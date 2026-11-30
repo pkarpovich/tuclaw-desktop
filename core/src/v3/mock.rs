@@ -26,12 +26,12 @@ use uuid::Uuid;
 use super::client::AvatarOwner;
 use super::dto::{
     Agent, AgentId, AgentRun, AgentState, Attachment, AttachmentId, AttachmentKind, Author,
-    AuthorKind, AvatarSet, AvatarUrl, Binding, Channel, ClientMessageId, ContextUsage, FireMark,
-    Group, GroupId, ImageKind, InputId, Me, MePatch, Message, MessageId, MessageKind, MessagesPage,
-    Mirror, Outcome, Placement, Post, Posted, ReadAnswer, ReplyPost, Role, RowKind, RunDetail,
-    RunId, RunRow, RunStatus, RunSummary, Schedule, ScheduleKind, Seq, StepRow, SuggestedReplies,
-    Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId,
-    Usage, Wiring, WiringChange,
+    AuthorKind, AvatarSet, AvatarUrl, Binding, Chain, ChainState, Channel, ClientMessageId,
+    ContextUsage, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message, MessageId,
+    MessageKind, MessagesPage, Mirror, Outcome, Placement, Post, Posted, ReadAnswer, ReplyPost,
+    Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary, Schedule, ScheduleKind, Seq,
+    StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun,
+    TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
 };
 use super::frames::{
     AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, RunFinished,
@@ -247,6 +247,7 @@ struct World {
     tasks: Vec<Task>,
     task_runs: HashMap<TaskId, Vec<TaskRun>>,
     fires: Vec<(SurfaceId, FireMark)>,
+    chains: Vec<Chain>,
     avatars: HashMap<AvatarOwner, Avatar>,
     next_message: i64,
     next_input: i64,
@@ -330,6 +331,12 @@ impl MockTransport {
     /// Fires an automation now: records the attempt and sends `task.fired` on its surface.
     pub fn fire_task(&self, id: &TaskId, outcome: Outcome) {
         self.lock().fire(id, outcome);
+    }
+
+    /// Sends `chain` as a `chain.updated` now, its `seq` set to the frame's, and keeps it for the
+    /// newest page while it is not closed (v3.18).
+    pub fn update_chain(&self, chain: Chain) {
+        self.lock().update_chain(chain);
     }
 
     /// Serves `bytes` at a public `url`, as a picture host an agent links to would.
@@ -696,6 +703,7 @@ impl World {
             tasks: Vec::new(),
             task_runs: HashMap::new(),
             fires: Vec::new(),
+            chains: Vec::new(),
             avatars: HashMap::from([
                 (
                     AvatarOwner::Agent(AgentId(1)),
@@ -820,6 +828,7 @@ impl World {
             tasks,
             task_runs: HashMap::new(),
             fires: Vec::new(),
+            chains: Vec::new(),
             avatars: HashMap::new(),
             next_message,
             next_input: 1,
@@ -1934,6 +1943,26 @@ impl World {
         to_json(&self.tasks[index])
     }
 
+    fn update_chain(&mut self, chain: Chain) {
+        let mut chain = chain;
+        chain.seq = Seq(self.head + 1);
+        let mut kept = Vec::new();
+        for known in std::mem::take(&mut self.chains) {
+            if known.id != chain.id {
+                kept.push(known);
+            }
+        }
+        self.chains = kept;
+        let surface = chain.surface_id;
+        let payload = json!({ "chain": chain });
+        match chain.state {
+            ChainState::Closed => {}
+            ChainState::Open => self.chains.push(chain),
+            ChainState::Unknown => self.chains.push(chain),
+        }
+        self.persist("chain.updated", Some(surface), None, &payload);
+    }
+
     fn fire(&mut self, id: &TaskId, outcome: Outcome) {
         let Some(index) = self.task_index(id) else {
             return;
@@ -2499,10 +2528,23 @@ impl World {
             }
             automations.push(mark.clone());
         }
+        let chains = match before {
+            Some(_) => None,
+            None => {
+                let mut open = Vec::new();
+                for chain in &self.chains {
+                    if chain.surface_id == surface {
+                        open.push(chain.clone());
+                    }
+                }
+                Some(open)
+            }
+        };
         to_json(&MessagesPage {
             messages,
             has_more,
             automations,
+            chains,
         })
     }
 
@@ -2550,6 +2592,7 @@ impl World {
                     "run.reset".into(),
                     "run.finished".into(),
                     "message.created".into(),
+                    "chain.updated".into(),
                     "text.delta".into(),
                     "input.accepted".into(),
                 ],
@@ -3153,6 +3196,7 @@ mod tests {
             Frame::SurfaceRead(_) => "surface.read",
             Frame::SurfaceUpdated(_) => "surface.updated",
             Frame::GroupsChanged(_) => "groups.changed",
+            Frame::ChainUpdated(_) => "chain.updated",
             Frame::TextDelta(_) => "text.delta",
             Frame::InputAccepted(_) => "input.accepted",
             Frame::Unknown(_) => "unknown",
@@ -3404,6 +3448,47 @@ mod tests {
             block_on(client.run(&RunId("nope".into()))),
             Err(ApiError::NotFound)
         );
+    }
+
+    fn fixture_chain() -> Chain {
+        let Frame::ChainUpdated(updated) = crate::v3::golden::frame("chain_updated") else {
+            panic!("chain.updated decodes");
+        };
+        updated.chain
+    }
+
+    #[test]
+    fn a_chain_update_is_a_persisted_frame_and_the_newest_page_holds_open_chains() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        let head = mock.head();
+        mock.update_chain(fixture_chain());
+        let frames = drain(&mut connection);
+        let [Frame::ChainUpdated(updated)] = frames.as_slice() else {
+            panic!("one chain.updated, got {:?}", kinds(&frames));
+        };
+        assert_eq!(updated.seq, Seq(head.0 + 1));
+        assert_eq!(updated.chain.seq, updated.seq);
+        let page = block_on(client.messages(SurfaceId(1), 50)).expect("page");
+        assert_eq!(page.chains, Some(vec![updated.chain.clone()]));
+        let other = block_on(client.messages(SurfaceId(2), 50)).expect("page");
+        assert_eq!(other.chains, Some(Vec::new()));
+        let older = block_on(client.messages_before(SurfaceId(1), MessageId(9000), 50))
+            .expect("older page");
+        assert_eq!(older.chains, None);
+        let mut closed = fixture_chain();
+        closed.state = ChainState::Closed;
+        mock.update_chain(closed);
+        let page = block_on(client.messages(SurfaceId(1), 50)).expect("page");
+        assert_eq!(page.chains, Some(Vec::new()));
+        let mut connection = block_on(client.connect(Some(head))).expect("reconnects");
+        let mut replayed = Vec::new();
+        for frame in drain(&mut connection) {
+            if let Frame::ChainUpdated(updated) = frame {
+                replayed.push(updated.chain.state);
+            }
+        }
+        assert_eq!(replayed, vec![ChainState::Open, ChainState::Closed]);
     }
 
     #[test]

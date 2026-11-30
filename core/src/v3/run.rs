@@ -454,6 +454,7 @@ impl Run {
             Frame::SurfaceRead(_) => Applied::NotMine,
             Frame::SurfaceUpdated(_) => Applied::NotMine,
             Frame::GroupsChanged(_) => Applied::NotMine,
+            Frame::ChainUpdated(_) => Applied::NotMine,
             Frame::RunSnapshot(snapshot) => self.apply_snapshot(snapshot),
             Frame::RunStarted(event) => {
                 self.begin(event);

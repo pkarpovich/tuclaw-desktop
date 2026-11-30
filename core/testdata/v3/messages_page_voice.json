@@ -33,5 +33,6 @@
     "suggested_replies": null
   }],
   "has_more": false,
-  "automations": []
+  "automations": [],
+  "chains": []
 }

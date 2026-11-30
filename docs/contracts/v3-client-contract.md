@@ -443,3 +443,54 @@ Agreed 2026-10-08 after the desktop shipped without a way to reply to a message.
 
 - **`POST /api/v3/surfaces/{id}/messages`** takes an optional `reply_to_message_id`. The message it names must be on the same surface; an unknown message, one on another surface, or an id that is not positive is `400`, with nothing stored. The stored message carries it as its `reply_to_message_id`, and the agent's prompt names it (`[reply to msg:N]`).
 - **`POST /api/v3/surfaces/{id}/voice`** takes the same reply-to as a query parameter, `?reply_to_message_id=N`, beside `addressed_agent_id`. A malformed one is `400` before the upload is read, and one naming a message of another surface is `400` after transcription, with nothing stored.
+
+## v3.18 additions: open chains
+
+Agreed 2026-12-01 with the desktop. A chain is a piece of work that one message started and that more than one agent takes part in: the user asks an agent, the agent asks other agents, they answer. A client shows one line under the message that started the chain while the chain is open, and the line opens into the list of steps.
+
+**The `chain` object.** The server always sends it whole.
+
+```json
+{
+  "id": 429,
+  "surface_id": 1,
+  "message_id": 15268,
+  "kind": "user",
+  "state": "open",
+  "seq": 48211,
+  "created_at": "2026-11-30T11:15:40Z",
+  "finished_at": null,
+  "steps": [
+    {"id": 429, "parent_id": null, "kind": "user", "agent_id": 1, "customer_agent_id": null,
+     "surface_id": 1, "question_message_id": 15268, "state": "waiting", "outcome": null,
+     "created_at": "2026-11-30T11:15:40Z", "finished_at": null},
+    {"id": 430, "parent_id": 429, "kind": "agent", "agent_id": 3, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15270, "state": "done", "outcome": "answered",
+     "created_at": "2026-11-30T11:15:47Z", "finished_at": "2026-11-30T11:15:57Z"},
+    {"id": 432, "parent_id": 429, "kind": "agent", "agent_id": 10, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15274, "state": "open", "outcome": null,
+     "created_at": "2026-11-30T11:16:02Z", "finished_at": null}
+  ]
+}
+```
+
+- `id` is the id of the chain and of its first step. It never changes.
+- `kind`: `user` (a user message started it) or `task` (a scheduled task did).
+- `surface_id` and `message_id` say where the line goes: the message that started the chain and its channel. For `user` it is the user's message. For `task` it is the first question the task's agent posted to another agent. `message_id` is `null` when that message is gone; a client then draws nothing.
+- `state`: `open` while any step is `open` or `waiting`, else `closed`. The first step may be `done` while the chain is `open`. A closed chain may open again (an agent made a promise after its answer): the same `id`, `state: "open"`, a larger `seq`.
+- `seq` is the `seq` of the newest `chain.updated` event of this chain. A client keeps, for one chain id, the object with the larger `seq`.
+- `steps` is a flat list in the order the steps began, the first step included. A client builds the tree from `parent_id`. A step is one agent's part of the work: the server joins the turns of one agent in its line into one step, so a client never sees the same agent twice in a row on one path.
+- A step: `id` (stable for the life of the chain), `parent_id` (`null` for the first step), `kind` (`user`, `task` or `agent`: what the step answers), `agent_id` (the agent that does the work), `customer_agent_id` (the agent it answers; `null` when it answers the user or a task), `surface_id` (the channel the step runs in, which may differ from the chain's), `question_message_id` (the message that asked for the step, or `null`), `state` (`open`: the agent has work to do; `waiting`: it waits for the steps under it; `done`, `failed`, `cancelled`), `outcome` (for `done` only: `answered` or `silent`, the agent had nothing to add; `null` otherwise), `created_at`, `finished_at` (`null` until the step ends).
+- A step exists from the moment its question is asked. An agent that will be asked later is not in the list.
+- A client computes every duration itself from `created_at`, `finished_at` and its own clock.
+- A client must accept an unknown `kind`, `state` or `outcome`.
+
+**Where a client gets it.**
+
+- `GET /surfaces/{id}/messages` without `before` carries `chains`: every open chain whose `surface_id` is this surface, whether or not its message is on the page. It is the whole set: a client replaces the chains it holds for the surface with it. A page with `before` has no `chains` field. In a page `seq` is the newest event of that chain at the time the page was built.
+- **New frame `chain.updated`** (persisted, `seq` and `surface_id` in the envelope, no `run_id`): `payload {chain}`. The server sends it when a step is added to a chain and when a step changes its state. The last frame of a chain has `state: "closed"`, and a client then removes the line. The object is built when the frame is sent, so a frame replayed after `since` carries the chain as it is now. `hello.capabilities.events` lists `chain.updated`.
+- A chain begins when its first step gets a second one. A message that one agent answers alone has no chain and sends no frame.
+
+Fixtures: `testdata/v3/frames/chain_updated.json`, `testdata/v3/messages_page_chains.json`; `messages_page.json` and `messages_page_voice.json` gain `"chains": []`.
+
+Additive: a client that ignores the field and the frame sees no change.

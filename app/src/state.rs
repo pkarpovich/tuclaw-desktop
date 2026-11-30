@@ -94,6 +94,7 @@ pub enum StateEvent {
     ChannelsChanged,
     Alert(Alert),
     ReplyStarted,
+    ChainsChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +203,7 @@ pub struct AppState {
     toast: Option<Toast>,
     next_toast: u64,
     fires: Vec<v3::FireMark>,
+    chains: BTreeMap<v3::ChainId, v3::Chain>,
     tasks: Vec<v3::Task>,
     selected_task: Option<v3::TaskId>,
     task_runs: HashMap<v3::TaskId, Vec<v3::TaskRun>>,
@@ -267,6 +269,7 @@ impl AppState {
             toast: None,
             next_toast: 0,
             fires: Vec::new(),
+            chains: BTreeMap::new(),
             tasks: Vec::new(),
             selected_task: None,
             task_runs: HashMap::new(),
@@ -1415,6 +1418,69 @@ impl AppState {
 
     pub fn is_open(&self, disclosure: Disclosure, by_default: bool) -> bool {
         by_default != self.toggled.contains(&disclosure)
+    }
+
+    pub fn chain_under(&self, message: MessageId) -> Option<crate::chain::Chain> {
+        let surface = link::surface_id(self.selected?);
+        let wanted = Some(link::v3_message_id(message));
+        for chain in self.chains.values() {
+            if chain.surface_id == surface
+                && chain.message_id == wanted
+                && chain.state == v3::ChainState::Open
+            {
+                return Some(link::chain(chain, &self.channels));
+            }
+        }
+        None
+    }
+
+    pub fn has_open_chain(&self) -> bool {
+        let Some(selected) = self.selected else {
+            return false;
+        };
+        let surface = link::surface_id(selected);
+        for chain in self.chains.values() {
+            if chain.surface_id == surface && chain.state == v3::ChainState::Open {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn chain_updated(&mut self, chain: v3::Chain, cx: &mut Context<Self>) {
+        if let Some(known) = self.chains.get(&chain.id)
+            && known.seq >= chain.seq
+        {
+            return;
+        }
+        match chain.state {
+            v3::ChainState::Closed => {
+                self.chains.remove(&chain.id);
+            }
+            v3::ChainState::Open => {
+                self.chains.insert(chain.id, chain);
+            }
+            v3::ChainState::Unknown => {
+                self.chains.insert(chain.id, chain);
+            }
+        }
+        cx.emit(StateEvent::ChainsChanged);
+        cx.notify();
+    }
+
+    fn replace_chains(&mut self, surface: v3::SurfaceId, chains: Vec<v3::Chain>) {
+        let mut kept = BTreeMap::new();
+        for (id, chain) in std::mem::take(&mut self.chains) {
+            if chain.surface_id != surface {
+                kept.insert(id, chain);
+            }
+        }
+        for chain in chains {
+            if chain.surface_id == surface {
+                kept.insert(chain.id, chain);
+            }
+        }
+        self.chains = kept;
     }
 
     pub fn run_log(&self, run: &str) -> Option<&RunLog> {
@@ -2882,6 +2948,9 @@ impl AppState {
         }
         self.messages = messages;
         self.merge_fires(page.automations);
+        if let Some(chains) = page.chains {
+            self.replace_chains(link::surface_id(channel), chains);
+        }
         self.history = if page.has_more {
             History::More
         } else {
@@ -3009,6 +3078,7 @@ impl AppState {
             Frame::Gap(_) => {
                 self.runs.clear();
                 self.queued.clear();
+                self.chains.clear();
                 true
             }
             Frame::InputAccepted(accepted) => self.accept(*accepted),
@@ -3076,6 +3146,10 @@ impl AppState {
             }
             Frame::SurfaceUpdated(updated) => {
                 self.surface_updated(updated, cx);
+                false
+            }
+            Frame::ChainUpdated(updated) => {
+                self.chain_updated(updated.chain.clone(), cx);
                 false
             }
             Frame::GroupsChanged(changed) => {
@@ -3396,6 +3470,7 @@ fn is_gap(frame: &Frame) -> bool {
         Frame::SurfaceRead(_) => false,
         Frame::SurfaceUpdated(_) => false,
         Frame::GroupsChanged(_) => false,
+        Frame::ChainUpdated(_) => false,
         Frame::TextDelta(_) => false,
         Frame::InputAccepted(_) => false,
         Frame::Unknown(_) => false,
@@ -3471,7 +3546,9 @@ mod tests {
     use super::{
         AppState, Draft, Filter, Inspector, Link, Player, Segment, SidebarVisibility, TICK, View,
     };
-    use crate::testing::{FakeSpeaker, channel_named, loaded, mocked, play, speaking};
+    use crate::testing::{
+        FakeSpeaker, channel_named, kitchen_chain, loaded, mocked, play, speaking,
+    };
 
     #[gpui::test]
     fn settings_take_the_run_slot_and_give_it_back(cx: &mut TestAppContext) {
@@ -3838,6 +3915,113 @@ mod tests {
         state.read_with(cx, |state, _cx| {
             assert_eq!(state.link(), &Link::Live);
             assert_eq!(state.messages().len(), 32);
+        });
+    }
+
+    fn newest_message(state: &Entity<AppState>, cx: &mut TestAppContext) -> MessageId {
+        state.read_with(cx, |state, _cx| {
+            state.messages().last().expect("the page has messages").id
+        })
+    }
+
+    fn chain_frame(seq: i64, chain: v3::Chain) -> v3::Frame {
+        v3::Frame::ChainUpdated(v3::ChainUpdated {
+            seq: v3::Seq(seq),
+            chain: v3::Chain {
+                seq: v3::Seq(seq),
+                ..chain
+            },
+        })
+    }
+
+    fn closed(chain: v3::Chain) -> v3::Chain {
+        v3::Chain {
+            state: v3::ChainState::Closed,
+            ..chain
+        }
+    }
+
+    #[gpui::test]
+    fn a_chain_stays_under_its_message_until_it_closes(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let anchor = newest_message(&state, cx);
+        mock.update_chain(kitchen_chain(anchor));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            let chain = state
+                .chain_under(anchor)
+                .expect("the line is under its message");
+            assert_eq!(chain.key, crate::chain::ChainKey(429));
+            assert_eq!(chain.steps.len(), 3);
+            assert!(state.has_open_chain());
+        });
+        mock.update_chain(closed(kitchen_chain(anchor)));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.chain_under(anchor), None);
+            assert!(!state.has_open_chain());
+        });
+    }
+
+    #[gpui::test]
+    fn an_older_copy_of_a_chain_changes_nothing(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let anchor = newest_message(&state, cx);
+        let head = mock.head().0;
+        let mut answered = kitchen_chain(anchor);
+        answered.steps[2].state = v3::StepState::Done;
+        answered.steps[2].outcome = Some(v3::StepOutcome::Answered);
+        state.update(cx, |state, cx| {
+            state.apply(chain_frame(head + 5, answered), cx);
+            state.apply(chain_frame(head + 3, kitchen_chain(anchor)), cx);
+            let chain = state.chain_under(anchor).expect("the newer copy stays");
+            assert_eq!(chain.steps[2].state, crate::chain::StepState::Answered);
+            state.apply(chain_frame(head + 4, closed(kitchen_chain(anchor))), cx);
+            assert!(state.chain_under(anchor).is_some());
+            state.apply(chain_frame(head + 6, closed(kitchen_chain(anchor))), cx);
+            assert_eq!(state.chain_under(anchor), None);
+            state.apply(chain_frame(head + 7, kitchen_chain(anchor)), cx);
+            assert!(
+                state.chain_under(anchor).is_some(),
+                "a closed chain may open again"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_newest_page_replaces_the_chains_of_its_channel(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let general = ChannelId(1);
+        let home = channel_named(&state, cx, "Smart Home");
+        let anchor = newest_message(&state, cx);
+        let head = mock.head().0;
+        state.update(cx, |state, cx| {
+            state.apply(chain_frame(head + 1, kitchen_chain(anchor)), cx)
+        });
+        state.read_with(cx, |state, _cx| assert!(state.has_open_chain()));
+        state.update(cx, |state, cx| state.select(home, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(
+                !state.has_open_chain(),
+                "a chain of another channel is not drawn here"
+            )
+        });
+        state.update(cx, |state, cx| state.select(general, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                state.chain_under(anchor),
+                None,
+                "the page does not hold the chain, so it is gone"
+            )
+        });
+        mock.update_chain(kitchen_chain(anchor));
+        state.update(cx, |state, cx| state.select(home, cx));
+        state.update(cx, |state, cx| state.select(general, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(state.chain_under(anchor).is_some())
         });
     }
 

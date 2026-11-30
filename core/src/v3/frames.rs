@@ -11,8 +11,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::dto::{
-    AgentId, ContextUsage, FireMark, Group, InputId, Message, MessageId, Outcome, RunId, Seq,
-    StepRow, Surface, SurfaceId, TaskId, ToolUseId, Usage, null_as_empty,
+    AgentId, Chain, ContextUsage, FireMark, Group, InputId, Message, MessageId, Outcome, RunId,
+    Seq, StepRow, Surface, SurfaceId, TaskId, ToolUseId, Usage, null_as_empty,
 };
 
 /// The envelope version this build speaks.
@@ -324,6 +324,20 @@ struct SurfacePayload {
     surface: Surface,
 }
 
+/// `chain.updated`: a chain as it is now, whole; the last one of a chain is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainUpdated {
+    /// The event's position in the log.
+    pub seq: Seq,
+    /// The chain as the server built it when it sent the frame.
+    pub chain: Chain,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChainPayload {
+    chain: Chain,
+}
+
 /// `groups.changed`: the sidebar groups as they are now, all of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupsChanged {
@@ -404,6 +418,8 @@ pub enum Frame {
     SurfaceUpdated(SurfaceUpdated),
     /// `groups.changed`.
     GroupsChanged(GroupsChanged),
+    /// `chain.updated`.
+    ChainUpdated(ChainUpdated),
     /// `text.delta`.
     TextDelta(TextDelta),
     /// `input.accepted`.
@@ -441,6 +457,7 @@ impl Frame {
             Frame::SurfaceRead(read) => Some(read.seq),
             Frame::SurfaceUpdated(updated) => Some(updated.seq),
             Frame::GroupsChanged(changed) => Some(changed.seq),
+            Frame::ChainUpdated(updated) => Some(updated.seq),
             Frame::TextDelta(_) => None,
             Frame::InputAccepted(_) => None,
             Frame::Unknown(unknown) => unknown.seq,
@@ -475,6 +492,7 @@ impl Frame {
             Frame::SurfaceRead(_) => None,
             Frame::SurfaceUpdated(_) => None,
             Frame::GroupsChanged(_) => None,
+            Frame::ChainUpdated(_) => None,
             Frame::TextDelta(delta) => Some(&delta.run_id),
             Frame::InputAccepted(_) => None,
             Frame::Unknown(_) => None,
@@ -641,6 +659,13 @@ pub fn decode(line: &str) -> Result<Frame, DecodeError> {
                 surface,
             })
         }
+        "chain.updated" => {
+            let ChainPayload { chain } = envelope.payload()?;
+            Frame::ChainUpdated(ChainUpdated {
+                seq: envelope.seq()?,
+                chain,
+            })
+        }
         "groups.changed" => {
             let GroupsPayload { groups } = envelope.payload()?;
             Frame::GroupsChanged(GroupsChanged {
@@ -750,6 +775,20 @@ mod tests {
     use crate::v3::GroupId;
     use crate::v3::dto::{ClientMessageId, MessageKind, RowKind, RunStatus};
     use crate::v3::golden::fixture;
+
+    #[test]
+    fn chain_updated_carries_the_whole_chain() {
+        let Frame::ChainUpdated(updated) = crate::v3::golden::frame("chain_updated") else {
+            panic!("chain.updated decodes");
+        };
+        assert_eq!(updated.seq, Seq(48211));
+        assert_eq!(updated.chain.seq, Seq(48211));
+        assert_eq!(updated.chain.id, crate::v3::ChainId(429));
+        assert_eq!(updated.chain.steps.len(), 3);
+        let frame = Frame::ChainUpdated(updated);
+        assert_eq!(frame.seq(), Some(Seq(48211)));
+        assert_eq!(frame.run_id(), None);
+    }
 
     #[test]
     fn surface_updated_and_groups_changed_carry_whole_rows() {
