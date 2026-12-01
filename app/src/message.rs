@@ -53,6 +53,7 @@ pub struct Look {
     pub trigger: Option<AnyElement>,
     pub stripe: Stripe,
     pub quote: Option<Quote>,
+    pub files: Option<AnyElement>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,7 @@ pub fn message_row(
         body,
         sent_at,
         voice,
+        attachments: _,
         run,
         weight: _,
         reply_to: _,
@@ -131,6 +133,7 @@ pub fn message_row(
         trigger,
         stripe,
         quote,
+        files,
     } = look;
     let writer = writer(*author, people);
     let MessageId(raw) = *id;
@@ -213,6 +216,9 @@ pub fn message_row(
             )),
             Segment::Quote(text) => column.child(quote_block(&key, text)),
         };
+    }
+    if let Some(files) = files {
+        column = column.child(files);
     }
     if let Some(suggestions) = suggestions {
         column = column.child(replies_block(*id, suggestions, actions.on_choose.clone()));

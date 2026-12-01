@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, FollowMode, FontWeight, IntoElement, ListAlignment,
-    ListOffset, ListScrollEvent, ListState, Pixels, Render, SharedString, Subscription, Task,
-    Window, canvas, div, list, prelude::*, px,
+    AnyElement, Bounds, Context, Div, Entity, ExternalPaths, FollowMode, FontWeight, IntoElement,
+    ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render, SharedString,
+    Subscription, Task, Window, canvas, div, list, prelude::*, px,
 };
 use time::OffsetDateTime;
 use tuclaw_core::grouping::day_title;
@@ -16,6 +16,7 @@ use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trig
 use crate::card;
 use crate::composer::Composer;
 use crate::control::{AvatarSize, Face, avatar};
+use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
 use crate::local;
@@ -140,6 +141,12 @@ impl Feed {
                 StateEvent::PicturesLoaded => {
                     feed.list.remeasure();
                     cx.notify();
+                }
+                StateEvent::FilesFailed(returned) => {
+                    let returned = returned.clone();
+                    feed.composer.update(cx, |composer, cx| {
+                        composer.restore_files(returned, window, cx)
+                    });
                 }
             },
         );
@@ -441,6 +448,10 @@ impl Feed {
             on_jump,
             card: card::actions(&self.state),
         };
+        let file_opener = self.state.clone();
+        let on_open: OnOpen = Rc::new(move |attached, _window, cx| {
+            file_opener.update(cx, |state, cx| state.open_file(attached, cx));
+        });
         let stopper = self.state.clone();
         let on_stop: OnStop = Rc::new(move |run, _window, cx| {
             stopper.update(cx, |state, cx| state.interrupt(run, cx));
@@ -487,7 +498,21 @@ impl Feed {
                         }
                         None => None,
                     };
+                    let files = if message.attachments.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            files::block(
+                                message.id,
+                                &message.attachments,
+                                state.files(),
+                                on_open.clone(),
+                            )
+                            .into_any_element(),
+                        )
+                    };
                     let look = Look {
+                        files,
                         stripe: stripe_of(state, message),
                         quote: quote_of(state, message),
                         fold,
@@ -571,6 +596,11 @@ impl Render for Feed {
             .flex_col()
             .size_full()
             .min_h(px(0.))
+            .on_drop(cx.listener(|feed, paths: &ExternalPaths, _window, cx| {
+                let paths = paths.paths().to_vec();
+                feed.composer
+                    .update(cx, |composer, cx| composer.add_paths(paths, cx));
+            }))
             .child(header_element(header, pulse, on_pulse))
             .child(
                 div()
@@ -1195,7 +1225,7 @@ fn empty_state() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use tuclaw_core::model::{AgentId, Author, Span};
+    use tuclaw_core::model::{AgentId, Author, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
     use tuclaw_core::v3::RunState;
@@ -2171,6 +2201,77 @@ mod tests {
             "the stopped run follows the message before it"
         );
         assert!(block < second, "and stays above what came after it");
+    }
+
+    #[gpui::test]
+    fn a_dropped_file_goes_out_alone_and_shows_under_its_message(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        let directory = std::env::temp_dir().join(format!("tuclaw-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let notes = directory.join("notes.txt");
+        std::fs::write(&notes, b"first line").unwrap();
+        feed.update(cx, |feed, cx| {
+            feed.composer
+                .update(cx, |composer, cx| composer.add_paths(vec![notes], cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "the file is a chip"
+        );
+        let send = cx
+            .debug_bounds("composer-send-feed")
+            .expect("the send button");
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(
+            cx.debug_bounds("composer-file-0").is_none(),
+            "the chips are cleared"
+        );
+        let (message, file) = state.read_with(cx, |state, _cx| {
+            let mut found = None;
+            for message in state.messages() {
+                if let Some(attached) = message.attachments.first() {
+                    found = Some((message.id, attached.id));
+                }
+            }
+            found.expect("the post arrived with its file")
+        });
+        let MessageId(message) = message;
+        let tuclaw_core::model::FileId(file) = file;
+        let card: &'static str = format!("message-{message}-file-{file}").leak();
+        assert!(cx.debug_bounds(card).is_some(), "the file card is drawn");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[gpui::test]
+    fn a_refused_post_puts_the_files_back_with_the_reason(cx: &mut TestAppContext) {
+        let (_mock, state, _feed, cx) = feed(cx);
+        state.update(cx, |state, cx| {
+            state
+                .send_draft(
+                    crate::state::Draft {
+                        body: "смотри".to_string(),
+                        addressed: None,
+                        files: vec![crate::files::Picked {
+                            name: "huge.bin".to_string(),
+                            bytes: vec![0; crate::files::LIMIT + 1],
+                        }],
+                    },
+                    cx,
+                )
+                .expect("sent")
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "the file is back"
+        );
+        assert!(
+            cx.debug_bounds("composer-files-error").is_some(),
+            "the reason is shown"
+        );
     }
 
     #[gpui::test]

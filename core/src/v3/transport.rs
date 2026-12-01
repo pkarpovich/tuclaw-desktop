@@ -5,7 +5,9 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::future::BoxFuture;
 use serde_json::Value;
 
-use super::dto::{AudioKind, ClientMessageId, ErrorBody, ErrorDetail, ImageKind, Seq, SurfaceId};
+use super::dto::{
+    AudioKind, ClientMessageId, ErrorBody, ErrorDetail, FilePart, ImageKind, Seq, SurfaceId,
+};
 use super::frames::{ClientFrame, Frame};
 
 /// An `https://` URL outside the daemon, the only kind of picture a message may link.
@@ -176,6 +178,13 @@ pub enum Body {
         kind: ImageKind,
         /// The encoded image.
         bytes: Vec<u8>,
+    },
+    /// A post with files (v3.19): a `message` part holding the JSON post and one `file` part each.
+    Files {
+        /// The JSON body of the plain post.
+        message: Value,
+        /// The files, 1 to 10.
+        files: Vec<FilePart>,
     },
     /// A raw voice recording, sent with its MIME type and idempotency key.
     Voice {

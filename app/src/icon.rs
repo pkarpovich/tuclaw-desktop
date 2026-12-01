@@ -18,6 +18,7 @@ icon_assets!(
         ChevronRight,
         Copy,
         Ellipsis,
+        File,
         Folder,
         Hash,
         List,
@@ -85,10 +86,11 @@ pub enum Glyph {
     Folder,
     Channels,
     Copy,
+    File,
 }
 
 impl Glyph {
-    pub const ALL: [Glyph; 37] = [
+    pub const ALL: [Glyph; 38] = [
         Glyph::Send,
         Glyph::Mention,
         Glyph::Agents,
@@ -126,6 +128,7 @@ impl Glyph {
         Glyph::Folder,
         Glyph::Channels,
         Glyph::Copy,
+        Glyph::File,
     ];
 
     fn name(self) -> IconName {
@@ -167,6 +170,7 @@ impl Glyph {
             Glyph::Folder => IconName::Folder,
             Glyph::Channels => IconName::List,
             Glyph::Copy => IconName::Copy,
+            Glyph::File => IconName::File,
         }
     }
 }

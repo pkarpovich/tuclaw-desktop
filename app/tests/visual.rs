@@ -8,11 +8,12 @@ use time::macros::datetime;
 use tuclaw_core::model::ChannelId;
 use tuclaw_core::v3::{AgentId, Client, MockTransport, Pace, Scenario, SurfaceId};
 use tuclaw_desktop::audio::RodioSpeaker;
+use tuclaw_desktop::files::Picked;
 use tuclaw_desktop::icon::Icons;
 use tuclaw_desktop::link::Source;
 use tuclaw_desktop::local;
 use tuclaw_desktop::shell::Shell;
-use tuclaw_desktop::state::AppState;
+use tuclaw_desktop::state::{AppState, Draft};
 
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 820.;
@@ -206,6 +207,49 @@ fn quoted_reply() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-quote", stage.shot(window))])
 }
 
+fn files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let shot = Picked {
+        name: "Screenshot 2026-12-01.png".to_string(),
+        bytes: include_bytes!("../../core/testdata/v3/media/avatar_agent.png").to_vec(),
+    };
+    let invoice = Picked {
+        name: "invoice.pdf".to_string(),
+        bytes: b"%PDF-1.7 invoice".repeat(5_800),
+    };
+    let mut sent = Ok(());
+    stage.update(|state, cx| {
+        sent = state.send_draft(
+            Draft {
+                body: "что на скриншоте и в счете?".to_string(),
+                addressed: None,
+                files: vec![shot, invoice],
+            },
+            cx,
+        );
+    });
+    sent.map_err(|error| error.to_string())?;
+    stage.mock.pump_control();
+    let mut arrived = false;
+    while !arrived && stage.mock.step() {
+        stage.settle();
+        stage.cx.update(|cx| {
+            for message in stage.state.read(cx).messages() {
+                if message.attachments.len() == 2 {
+                    arrived = true;
+                }
+            }
+        });
+    }
+    if !arrived {
+        return Err("the post with files did not arrive".into());
+    }
+    stage.wait(Duration::from_millis(200));
+    Ok(vec![("general-files", stage.shot(window))])
+}
+
 fn marked_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("General");
@@ -311,7 +355,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 8] = [
+const SCENES: [(&str, Scene); 9] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -320,6 +364,7 @@ const SCENES: [(&str, Scene); 8] = [
     ("sidebar activity", sidebar_activity),
     ("suggested replies", suggested_replies),
     ("reply and mention", reply_and_mention),
+    ("files", files),
 ];
 
 fn baselines() -> PathBuf {

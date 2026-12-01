@@ -752,6 +752,17 @@ mod tests {
     use crate::v3::golden::fixture;
 
     #[test]
+    fn a_message_created_carries_its_files() {
+        let Frame::MessageCreated(created) = crate::v3::golden::frame("message_created_files")
+        else {
+            panic!("message.created decodes");
+        };
+        assert_eq!(created.message.text, "что на скриншоте?");
+        assert_eq!(created.message.attachments.len(), 2);
+        assert_eq!(created.message.attachments[0].width, Some(2880));
+    }
+
+    #[test]
     fn surface_updated_and_groups_changed_carry_whole_rows() {
         let Frame::SurfaceUpdated(updated) = crate::v3::golden::frame("surface_updated") else {
             panic!("surface.updated decodes");

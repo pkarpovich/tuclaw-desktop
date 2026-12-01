@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -7,8 +8,8 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{AsyncApp, Context, EventEmitter, Task, WeakEntity};
 use time::OffsetDateTime;
 use tuclaw_core::model::{
-    Agent, AgentId, Author, Channel, ChannelId, Choice, Message, MessageId, Picture, RecordingId,
-    Span, Voice, Weight,
+    Agent, AgentId, Attached, Author, Channel, ChannelId, Choice, FileId, Message, MessageId,
+    Picture, RecordingId, Span, Voice, Weight,
 };
 use tuclaw_core::v3::{
     self, Applied, Backoff, ClientFrame, ClientMessageId, Frame, InputAccepted, Post, Run, RunId,
@@ -19,6 +20,7 @@ use crate::agent_settings::{
     self, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
 };
 use crate::audio::{self, Pcm, PeakCache, Speaker, Waveform};
+use crate::files::{self, FileShelf, Picked};
 use crate::link::{self, Source};
 use crate::notify::Alert;
 use crate::people::{self, Gallery, Me, People};
@@ -94,6 +96,14 @@ pub enum StateEvent {
     ChannelsChanged,
     Alert(Alert),
     ReplyStarted,
+    FilesFailed(Returned),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returned {
+    pub text: String,
+    pub files: Vec<Picked>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +156,7 @@ struct Pending {
 pub struct Draft {
     pub body: String,
     pub addressed: Option<AgentId>,
+    pub files: Vec<Picked>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +234,9 @@ pub struct AppState {
     waveforms: HashMap<RecordingId, Waveform>,
     unreadable: HashSet<RecordingId>,
     peak_cache: Option<PeakCache>,
+    files: FileShelf,
+    file_cache: Option<PathBuf>,
+    uploading: bool,
     filling: Filling,
     _waveforms: Option<Task<()>>,
     me: Me,
@@ -289,6 +303,9 @@ impl AppState {
             waveforms: HashMap::new(),
             unreadable: HashSet::new(),
             peak_cache: None,
+            files: FileShelf::new(),
+            file_cache: None,
+            uploading: false,
             filling: Filling::Idle,
             _waveforms: None,
             me: Me::default(),
@@ -1058,6 +1075,131 @@ impl AppState {
         }
         self.recording = Recording::Idle;
         cx.notify();
+    }
+
+    pub fn with_file_cache(mut self, directory: PathBuf) -> AppState {
+        self.file_cache = Some(directory);
+        self
+    }
+
+    pub fn files(&self) -> &FileShelf {
+        &self.files
+    }
+
+    pub fn uploading(&self) -> bool {
+        self.uploading
+    }
+
+    fn send_files(
+        &mut self,
+        text: String,
+        addressed: Option<AgentId>,
+        files: Vec<Picked>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(channel) = self.selected else {
+            bail!("no channel is selected");
+        };
+        if self.uploading {
+            bail!("a post with files is still being sent");
+        }
+        if files.len() > files::COUNT {
+            bail!("a message takes at most {} files", files::COUNT);
+        }
+        let reply_to = self.replying.take();
+        let post = Post {
+            text: text.clone(),
+            addressed_agent_id: addressed.map(link::v3_agent_id),
+            client_message_id: ClientMessageId::random(),
+            reply_to_message_id: reply_to.map(link::v3_message_id),
+        };
+        let mut parts = Vec::new();
+        for Picked { name, bytes } in &files {
+            parts.push(v3::FilePart {
+                name: Some(name.clone()),
+                mime: None,
+                bytes: bytes.clone(),
+            });
+        }
+        let request = self
+            .client
+            .post_files(link::surface_id(channel), &post, parts);
+        self.uploading = true;
+        cx.spawn(async move |this, cx| {
+            let posted = request.await;
+            this.update(cx, |state, cx| {
+                state.uploading = false;
+                if let Err(error) = posted {
+                    cx.emit(StateEvent::FilesFailed(Returned {
+                        text,
+                        files,
+                        reason: failure_reason(&error),
+                    }));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn fill_files(&mut self, cx: &mut Context<Self>) {
+        for id in files::wanted(&self.messages, &self.files) {
+            self.files.insert(id, Remote::Loading);
+            let FileId(raw) = id;
+            let request = self.client.attachment(v3::AttachmentId(raw));
+            cx.spawn(async move |this, cx| {
+                let remote = match request.await {
+                    Ok(bytes) => match pictures::decode(bytes) {
+                        Some(shown) => Remote::Ready(shown),
+                        None => Remote::Failed,
+                    },
+                    Err(_) => Remote::Failed,
+                };
+                this.update(cx, |state, cx| {
+                    state.files.insert(id, remote);
+                    cx.emit(StateEvent::PicturesLoaded);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    pub fn open_file(&mut self, attached: Attached, cx: &mut Context<Self>) {
+        let saved = self.save_file(attached, cx);
+        cx.spawn(async move |_this, cx| {
+            if let Some(path) = saved.await {
+                cx.update(|cx| cx.open_with_system(&path));
+            }
+        })
+        .detach();
+    }
+
+    fn save_file(&self, attached: Attached, cx: &mut Context<Self>) -> Task<Option<PathBuf>> {
+        let Some(directory) = self.file_cache.clone() else {
+            return Task::ready(None);
+        };
+        let FileId(raw) = attached.id;
+        let path = directory
+            .join(raw.to_string())
+            .join(safe_name(&files::shown_name(&attached)));
+        if path.is_file() {
+            return Task::ready(Some(path));
+        }
+        let request = self.client.attachment(v3::AttachmentId(raw));
+        cx.spawn(async move |_this, cx| {
+            let bytes = request.await.ok()?;
+            let target = path.clone();
+            cx.background_executor()
+                .spawn(async move { write_file(&target, &bytes) })
+                .await
+                .ok()?;
+            Some(path)
+        })
     }
 
     pub fn with_peak_cache(mut self, cache: PeakCache) -> AppState {
@@ -2414,14 +2556,22 @@ impl AppState {
             Draft {
                 body,
                 addressed: None,
+                files: Vec::new(),
             },
             cx,
         )
     }
 
     pub fn send_draft(&mut self, draft: Draft, cx: &mut Context<Self>) -> Result<()> {
-        let Draft { body, addressed } = draft;
+        let Draft {
+            body,
+            addressed,
+            files,
+        } = draft;
         let text = body.trim().to_string();
+        if !files.is_empty() {
+            return self.send_files(text, addressed, files, cx);
+        }
         if text.is_empty() {
             return Ok(());
         }
@@ -2438,6 +2588,7 @@ impl AppState {
             body: vec![Span::Text(text.clone())],
             sent_at: OffsetDateTime::now_utc(),
             voice: None,
+            attachments: Vec::new(),
             run: None,
             weight: Weight::Mine,
             reply_to,
@@ -2496,6 +2647,7 @@ impl AppState {
             body: vec![Span::Text(option.clone())],
             sent_at: crate::local::now(),
             voice: None,
+            attachments: Vec::new(),
             run: None,
             weight: Weight::Mine,
             reply_to: Some(answer),
@@ -2833,6 +2985,7 @@ impl AppState {
         self.messages = older;
         self.fill_waveforms(cx);
         self.fill_message_pictures(cx);
+        self.fill_files(cx);
         self.open_failed_logs(cx);
         cx.emit(StateEvent::OlderLoaded);
         cx.notify();
@@ -2889,6 +3042,7 @@ impl AppState {
         };
         self.fill_waveforms(cx);
         self.fill_message_pictures(cx);
+        self.fill_files(cx);
         self.open_failed_logs(cx);
         cx.emit(StateEvent::MessagesLoaded);
         cx.notify();
@@ -3221,11 +3375,47 @@ impl AppState {
             self.messages.push(mapped);
             self.fill_waveforms(cx);
             self.fill_message_pictures(cx);
+            self.fill_files(cx);
+            self.fill_files(cx);
             self.open_failed_logs(cx);
         }
         cx.emit(StateEvent::MessageAppended);
         cx.notify();
     }
+}
+
+fn failure_reason(error: &v3::ApiError) -> String {
+    match error {
+        v3::ApiError::Invalid(message) => message.clone(),
+        v3::ApiError::Refused { code: _, message } => message.clone(),
+        v3::ApiError::Unauthorized => error.to_string(),
+        v3::ApiError::NotFound => error.to_string(),
+        v3::ApiError::Conflict => error.to_string(),
+        v3::ApiError::Unavailable => error.to_string(),
+        v3::ApiError::Transport(_) => error.to_string(),
+        v3::ApiError::Decode(_) => error.to_string(),
+    }
+}
+
+fn safe_name(name: &str) -> String {
+    let mut safe = String::new();
+    for letter in name.chars() {
+        match letter {
+            '/' | '\\' | ':' => safe.push('_'),
+            letter => safe.push(letter),
+        }
+    }
+    match safe.trim_start_matches('.') {
+        "" => "file".to_string(),
+        _ => safe,
+    }
+}
+
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
 }
 
 fn alerting_agent(message: &v3::Message) -> Option<Option<v3::AgentId>> {
@@ -3722,6 +3912,129 @@ mod tests {
             .messages
     }
 
+    const SHOT: &[u8] = include_bytes!("../../core/testdata/v3/media/avatar_agent.png");
+
+    fn with_files(state: &AppState) -> &tuclaw_core::model::Message {
+        let mut found = None;
+        for message in state.messages() {
+            if !message.attachments.is_empty() {
+                found = Some(message);
+            }
+        }
+        found.expect("a message with files arrived")
+    }
+
+    fn picked(name: &str, bytes: &[u8]) -> crate::files::Picked {
+        crate::files::Picked {
+            name: name.to_string(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn send_files(
+        state: &Entity<AppState>,
+        cx: &mut TestAppContext,
+        body: &str,
+        files: Vec<crate::files::Picked>,
+    ) {
+        state.update(cx, |state, cx| {
+            state
+                .send_draft(
+                    Draft {
+                        body: body.to_string(),
+                        addressed: None,
+                        files,
+                    },
+                    cx,
+                )
+                .expect("sent")
+        });
+    }
+
+    #[gpui::test]
+    fn a_post_with_files_arrives_with_its_image_and_its_file(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        send_files(
+            &state,
+            cx,
+            "",
+            vec![picked("shot.png", SHOT), picked("notes.txt", b"first line")],
+        );
+        state.read_with(cx, |state, _cx| assert!(state.uploading()));
+        cx.run_until_parked();
+        play(&mock, cx);
+        state.read_with(cx, |state, _cx| {
+            assert!(!state.uploading());
+            let user_post = with_files(state);
+            assert_eq!(user_post.author, tuclaw_core::model::Author::User);
+            assert_eq!(user_post.attachments.len(), 2);
+            let image = &user_post.attachments[0];
+            let tuclaw_core::model::AttachedKind::Image { width, height } = image.kind else {
+                panic!("the png is an image, got {:?}", image.kind);
+            };
+            assert!(width.is_some() && height.is_some());
+            assert_eq!(
+                user_post.attachments[1].kind,
+                tuclaw_core::model::AttachedKind::File
+            );
+            let Some(crate::pictures::Remote::Ready(shown)) = state.files().get(&image.id) else {
+                panic!("the image was fetched and decoded");
+            };
+            assert!(shown.width > 0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_post_with_files_hands_the_draft_back(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let failures = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = failures.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&state, move |_state, event: &super::StateEvent, _cx| {
+                if let super::StateEvent::FilesFailed(returned) = event {
+                    seen.borrow_mut().push(returned.clone());
+                }
+            })
+        });
+        let huge = vec![0u8; crate::files::LIMIT + 1];
+        send_files(&state, cx, "смотри", vec![picked("huge.bin", &huge)]);
+        cx.run_until_parked();
+        let failures = failures.borrow();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].text, "смотри");
+        assert_eq!(failures[0].files.len(), 1);
+        assert!(
+            failures[0].reason.contains("20971520"),
+            "{}",
+            failures[0].reason
+        );
+        state.read_with(cx, |state, _cx| assert!(!state.uploading()));
+    }
+
+    #[gpui::test]
+    fn opening_a_file_saves_it_under_its_name(cx: &mut TestAppContext) {
+        let directory = std::env::temp_dir().join(format!("tuclaw-open-{}", std::process::id()));
+        let (mock, state) = loaded(cx);
+        state.update(cx, |state, _cx| state.file_cache = Some(directory.clone()));
+        send_files(&state, cx, "", vec![picked("notes.txt", b"first line")]);
+        cx.run_until_parked();
+        play(&mock, cx);
+        let attached = state.read_with(cx, |state, _cx| with_files(state).attachments[0].clone());
+        let tuclaw_core::model::FileId(raw) = attached.id;
+        let saved = state.update(cx, |state, cx| state.save_file(attached, cx));
+        cx.run_until_parked();
+        let saved = cx
+            .foreground_executor()
+            .block_test(saved)
+            .expect("the file is saved");
+        assert_eq!(saved, directory.join(raw.to_string()).join("notes.txt"));
+        assert_eq!(
+            std::fs::read(&saved).expect("the file is on disk"),
+            b"first line"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
     fn send_in_general(
         mock: &MockTransport,
         state: &Entity<AppState>,
@@ -3756,6 +4069,7 @@ mod tests {
                     Draft {
                         body: "@magnet_feed any releases?".to_string(),
                         addressed: Some(AgentId(3)),
+                        files: Vec::new(),
                     },
                     cx,
                 )
