@@ -810,7 +810,7 @@ mod tests {
         else {
             panic!("message.created decodes");
         };
-        assert_eq!(created.message.text, "что на скриншоте?");
+        assert_eq!(created.message.text, "что на картинке и что в файле?");
         assert_eq!(created.message.attachments.len(), 2);
         assert_eq!(created.message.attachments[0].width, Some(2880));
     }

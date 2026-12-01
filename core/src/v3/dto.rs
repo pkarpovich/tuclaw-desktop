@@ -1555,7 +1555,8 @@ mod tests {
             }
         );
         assert_eq!(attachments[1].kind, AttachmentKind::File);
-        assert_eq!(attachments[1].name.as_deref(), Some("invoice.pdf"));
+        assert_eq!(attachments[1].name.as_deref(), Some("report.csv"));
+        assert_eq!(attachments[1].mime, "text/csv");
         assert_eq!(attachments[1].width, None);
         let voice: MessagesPage =
             serde_json::from_str(include_str!("../../testdata/v3/messages_page_voice.json"))
