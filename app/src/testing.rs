@@ -194,3 +194,14 @@ pub fn long_world(count: i64) -> Seed {
         tasks: Vec::new(),
     }
 }
+
+pub fn kitchen_chain(message: tuclaw_core::model::MessageId) -> tuclaw_core::v3::Chain {
+    let line = include_str!("../../core/testdata/v3/frames/chain_updated.json");
+    let Ok(tuclaw_core::v3::Frame::ChainUpdated(updated)) = tuclaw_core::v3::decode(line) else {
+        panic!("chain.updated decodes");
+    };
+    let mut chain = updated.chain;
+    chain.message_id = Some(crate::link::v3_message_id(message));
+    chain.steps[2].agent_id = tuclaw_core::v3::AgentId(2);
+    chain
+}

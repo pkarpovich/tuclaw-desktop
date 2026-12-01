@@ -178,6 +178,7 @@ impl Session {
             Frame::SurfaceRead(_) => {}
             Frame::SurfaceUpdated(_) => {}
             Frame::GroupsChanged(_) => {}
+            Frame::ChainUpdated(_) => {}
             Frame::MessageCreated(created) => {
                 let message = created.message.clone();
                 if let Some(run_id) = &message.run_id

@@ -90,6 +90,7 @@ impl Shell {
                 StateEvent::ChannelsChanged => {}
                 StateEvent::Alert(_) => {}
                 StateEvent::ReplyStarted => {}
+                StateEvent::ChainsChanged => {}
             },
         );
         let built = state.clone();

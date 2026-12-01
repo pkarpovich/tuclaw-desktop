@@ -5,12 +5,14 @@ use std::time::Duration;
 use gpui::{AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Size, px};
 use image::{Rgba, RgbaImage};
 use time::macros::datetime;
-use tuclaw_core::model::ChannelId;
-use tuclaw_core::v3::{AgentId, Client, MockTransport, Pace, Scenario, SurfaceId};
+use tuclaw_core::model::{ChannelId, MessageId};
+use tuclaw_core::v3::{AgentId, Chain, Client, MockTransport, Pace, Scenario, SurfaceId};
 use tuclaw_desktop::audio::RodioSpeaker;
+use tuclaw_desktop::chain::ChainKey;
 use tuclaw_desktop::icon::Icons;
 use tuclaw_desktop::link::Source;
 use tuclaw_desktop::local;
+use tuclaw_desktop::runlog::Disclosure;
 use tuclaw_desktop::shell::Shell;
 use tuclaw_desktop::state::AppState;
 
@@ -206,6 +208,65 @@ fn quoted_reply() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-quote", stage.shot(window))])
 }
 
+fn open_chain() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let mut anchor = None;
+    stage.cx.update(|cx| {
+        anchor = stage
+            .state
+            .read(cx)
+            .messages()
+            .last()
+            .map(|message| message.id);
+    });
+    let Some(MessageId(anchor)) = anchor else {
+        return Err("General has no messages".into());
+    };
+    let step = |id: i64,
+                parent: Option<i64>,
+                agent: i64,
+                surface: i64,
+                state: &str,
+                outcome: Option<&str>,
+                asked: &str,
+                ended: Option<&str>| {
+        serde_json::json!({
+            "id": id, "parent_id": parent, "kind": if parent.is_some() { "agent" } else { "user" },
+            "agent_id": agent, "customer_agent_id": parent.map(|_| 1), "surface_id": surface,
+            "question_message_id": null, "state": state, "outcome": outcome,
+            "created_at": asked, "finished_at": ended
+        })
+    };
+    let chain: Chain = serde_json::from_value(serde_json::json!({
+        "id": 900, "surface_id": 1, "message_id": anchor, "kind": "user", "state": "open",
+        "seq": 1, "created_at": "2026-10-03T15:57:00Z", "finished_at": null,
+        "steps": [
+            step(900, None, 1, 1, "waiting", None, "2026-10-03T15:57:00Z", None),
+            step(901, Some(900), 2, 3, "done", Some("answered"), "2026-10-03T15:57:10Z", Some("2026-10-03T15:57:50Z")),
+            step(902, Some(900), 3, 3, "done", Some("silent"), "2026-10-03T15:57:20Z", Some("2026-10-03T15:57:32Z")),
+            step(903, Some(900), 4, 3, "open", None, "2026-10-03T15:59:10Z", None),
+        ]
+    }))
+    .map_err(|error| error.to_string())?;
+    stage.mock.update_chain(chain);
+    stage.settle();
+    stage.update(|state, cx| state.toggle(Disclosure::Chain(ChainKey(900)), cx));
+    let mut drawn = false;
+    stage.cx.update(|cx| {
+        drawn = stage
+            .state
+            .read(cx)
+            .chain_under(MessageId(anchor))
+            .is_some();
+    });
+    if !drawn {
+        return Err("the chain is not under its message".into());
+    }
+    Ok(vec![("general-chain", stage.shot(window))])
+}
+
 fn marked_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("General");
@@ -311,7 +372,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 8] = [
+const SCENES: [(&str, Scene); 9] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -320,6 +381,7 @@ const SCENES: [(&str, Scene); 8] = [
     ("sidebar activity", sidebar_activity),
     ("suggested replies", suggested_replies),
     ("reply and mention", reply_and_mention),
+    ("open chain", open_chain),
 ];
 
 fn baselines() -> PathBuf {

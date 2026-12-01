@@ -14,6 +14,7 @@ use tuclaw_core::v3;
 
 use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trigger_tag};
 use crate::card;
+use crate::chain::{self, Fold as ChainFold};
 use crate::composer::Composer;
 use crate::control::{AvatarSize, Face, avatar};
 use crate::icon::{Glyph, icon};
@@ -24,12 +25,13 @@ use crate::message::{
 };
 use crate::people::People;
 use crate::plain;
-use crate::runlog::{self, OnDisclose};
+use crate::runlog::{self, Disclosure, OnDisclose};
 use crate::state::{AppState, History, StateEvent};
 
 const PREFETCH: usize = 3;
 const QUIET_GAP: time::Duration = time::Duration::hours(1);
 const SEEN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const QUOTE_LIMIT: usize = 80;
 use crate::theme;
 
@@ -43,6 +45,7 @@ pub struct Feed {
     _events: Subscription,
     _activation: Subscription,
     _seen: Option<Task<()>>,
+    _tick: Task<()>,
     painted: Painted,
 }
 
@@ -141,6 +144,10 @@ impl Feed {
                     feed.list.remeasure();
                     cx.notify();
                 }
+                StateEvent::ChainsChanged => {
+                    feed.list.remeasure();
+                    cx.notify();
+                }
             },
         );
         let watcher = state.clone();
@@ -187,6 +194,18 @@ impl Feed {
             .with_state(state.clone(), cx)
         });
         state.update(cx, |state, cx| state.read_to_newest(cx));
+        let tick = cx.spawn(async move |feed, cx| {
+            loop {
+                cx.background_executor().timer(CHAIN_TICK).await;
+                let Ok(()) = feed.update(cx, |feed, cx| {
+                    if feed.state.read(cx).has_open_chain() {
+                        cx.notify();
+                    }
+                }) else {
+                    return;
+                };
+            }
+        });
         Feed {
             state,
             list,
@@ -197,6 +216,7 @@ impl Feed {
             _events: events,
             _activation: activation,
             _seen: None,
+            _tick: tick,
             painted: Rc::new(RefCell::new(HashMap::new())),
         }
     }
@@ -487,7 +507,23 @@ impl Feed {
                         }
                         None => None,
                     };
+                    let chain = state.chain_under(message.id).map(|chain| {
+                        let fold = if state.is_open(Disclosure::Chain(chain.key), false) {
+                            ChainFold::Open
+                        } else {
+                            ChainFold::Closed
+                        };
+                        chain::render(
+                            &chain,
+                            fold,
+                            &state.people(),
+                            local::now(),
+                            actions.on_disclose.clone(),
+                        )
+                        .into_any_element()
+                    });
                     let look = Look {
+                        chain,
                         stripe: stripe_of(state, message),
                         quote: quote_of(state, message),
                         fold,
@@ -1195,7 +1231,7 @@ fn empty_state() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use tuclaw_core::model::{AgentId, Author, Span};
+    use tuclaw_core::model::{AgentId, Author, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
     use tuclaw_core::v3::RunState;
@@ -1204,7 +1240,7 @@ mod tests {
     use crate::live::RunView;
     use crate::runlog::{Row, StepStatus};
     use crate::state::{AppState, Recording};
-    use crate::testing::{FakeRecorder, channel_named, loaded, play};
+    use crate::testing::{FakeRecorder, channel_named, kitchen_chain, loaded, play};
 
     fn feed(
         cx: &mut TestAppContext,
@@ -2171,6 +2207,56 @@ mod tests {
             "the stopped run follows the message before it"
         );
         assert!(block < second, "and stays above what came after it");
+    }
+
+    #[gpui::test]
+    fn an_open_chain_is_a_line_under_its_message_that_opens_into_its_steps(
+        cx: &mut TestAppContext,
+    ) {
+        let (mock, state, _feed, cx) = feed(cx);
+        let anchor = state.read_with(cx, |state, _cx| {
+            state.messages().last().expect("the page has messages").id
+        });
+        mock.update_chain(kitchen_chain(anchor));
+        cx.run_until_parked();
+        let line = cx
+            .debug_bounds("chain-429")
+            .expect("the chain line is drawn");
+        let MessageId(raw) = anchor;
+        let message: &'static str = format!("message-{raw}").leak();
+        let row = cx.debug_bounds(message).expect("its message is drawn");
+        assert!(
+            row.contains(&line.center()),
+            "the line sits in its message's row"
+        );
+        assert!(cx.debug_bounds("chain-429-step-430").is_none());
+        cx.simulate_click(line.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        for step in [
+            "chain-429-step-429",
+            "chain-429-step-430",
+            "chain-429-step-432",
+        ] {
+            assert!(cx.debug_bounds(step).is_some(), "{step} is listed");
+        }
+        let root = cx
+            .debug_bounds("chain-429-step-429")
+            .expect("the first step");
+        let nested = cx
+            .debug_bounds("chain-429-step-430")
+            .expect("a step under it");
+        assert!(
+            nested.left() > root.left(),
+            "steps under the first are indented"
+        );
+        let mut done = kitchen_chain(anchor);
+        done.state = tuclaw_core::v3::ChainState::Closed;
+        mock.update_chain(done);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("chain-429").is_none(),
+            "a closed chain leaves nothing"
+        );
     }
 
     #[gpui::test]

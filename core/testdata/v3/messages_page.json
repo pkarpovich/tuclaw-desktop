@@ -33,5 +33,6 @@
     "suggested_replies": {"options": ["Ещё вариант", "Спасибо"], "open": true, "chosen": null}
   }],
   "has_more": true,
-  "automations": [{"task_id": "task-1759500000000000000-1a2b3c4d", "at": "2026-10-03T15:26:05Z", "outcome": "skipped"}]
+  "automations": [{"task_id": "task-1759500000000000000-1a2b3c4d", "at": "2026-10-03T15:26:05Z", "outcome": "skipped"}],
+  "chains": []
 }

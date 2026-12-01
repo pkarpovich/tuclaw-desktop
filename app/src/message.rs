@@ -53,6 +53,7 @@ pub struct Look {
     pub trigger: Option<AnyElement>,
     pub stripe: Stripe,
     pub quote: Option<Quote>,
+    pub chain: Option<AnyElement>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +132,7 @@ pub fn message_row(
         trigger,
         stripe,
         quote,
+        chain,
     } = look;
     let writer = writer(*author, people);
     let MessageId(raw) = *id;
@@ -172,6 +174,9 @@ pub fn message_row(
             on_play: actions.on_play.clone(),
         };
         column = column.child(voice_card(*id, voice, answer, controls));
+        if let Some(chain) = chain {
+            column = column.child(chain);
+        }
         return with_reply(
             row(selector, face, column, stripe),
             *id,
@@ -219,6 +224,9 @@ pub fn message_row(
     }
     if let Some(pane) = pane {
         column = column.child(runlog::render(*id, pane, actions.on_disclose.clone()));
+    }
+    if let Some(chain) = chain {
+        column = column.child(chain);
     }
     with_reply(
         row(selector, face, column, stripe),

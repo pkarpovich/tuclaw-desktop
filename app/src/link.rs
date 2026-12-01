@@ -74,6 +74,63 @@ pub fn channel(surface: &v3::Surface, groups: &[v3::Group]) -> Channel {
     }
 }
 
+pub fn chain(chain: &v3::Chain, channels: &[Channel]) -> crate::chain::Chain {
+    let mut root = None;
+    let mut steps = Vec::new();
+    for step in &chain.steps {
+        let v3::StepId(id) = step.id;
+        if step.parent_id.is_none() && root.is_none() {
+            root = Some(step.id);
+        }
+        steps.push(crate::chain::Step {
+            id,
+            parent: step.parent_id.map(|v3::StepId(parent)| parent),
+            agent: agent_id(step.agent_id),
+            state: step_state(step.state, step.outcome),
+            asked: step.created_at,
+            ended: step.finished_at,
+        });
+    }
+    let mut places = Vec::new();
+    for step in &chain.steps {
+        if root.is_some() && step.parent_id == root && !places.contains(&step.surface_id) {
+            places.push(step.surface_id);
+        }
+    }
+    let mut asked_in = None;
+    if let [place] = places.as_slice()
+        && *place != chain.surface_id
+    {
+        for channel in channels {
+            if channel.id == channel_id(*place) {
+                asked_in = Some(channel.name.clone());
+            }
+        }
+    }
+    let v3::ChainId(key) = chain.id;
+    crate::chain::Chain {
+        key: crate::chain::ChainKey(key),
+        began: chain.created_at,
+        asked_in,
+        steps,
+    }
+}
+
+fn step_state(state: v3::StepState, outcome: Option<v3::StepOutcome>) -> crate::chain::StepState {
+    use crate::chain::StepState;
+    match (state, outcome) {
+        (v3::StepState::Open, _) => StepState::Working,
+        (v3::StepState::Waiting, _) => StepState::Waiting,
+        (v3::StepState::Done, Some(v3::StepOutcome::Answered)) => StepState::Answered,
+        (v3::StepState::Done, Some(v3::StepOutcome::Silent)) => StepState::Silent,
+        (v3::StepState::Done, Some(v3::StepOutcome::Unknown)) => StepState::Done,
+        (v3::StepState::Done, None) => StepState::Done,
+        (v3::StepState::Failed, _) => StepState::Failed,
+        (v3::StepState::Cancelled, _) => StepState::Cancelled,
+        (v3::StepState::Unknown, _) => StepState::Unknown,
+    }
+}
+
 pub fn message_id(message: v3::MessageId) -> MessageId {
     let v3::MessageId(id) = message;
     MessageId(id)
@@ -435,6 +492,71 @@ mod tests {
             r#"{"id": 4, "kind": "channel", "name": "Magnet Feed", "sort_order": 2}"#,
         )
         .unwrap()
+    }
+
+    fn fixture_chain() -> v3::Chain {
+        let line = include_str!("../../core/testdata/v3/frames/chain_updated.json");
+        let Ok(v3::Frame::ChainUpdated(updated)) = v3::decode(line) else {
+            panic!("chain.updated decodes");
+        };
+        updated.chain
+    }
+
+    fn named(id: i64, name: &str) -> Channel {
+        Channel {
+            id: ChannelId(id),
+            name: name.to_string(),
+            group: None,
+            kind: ChannelKind::Channel,
+            unread: 0,
+            replies: 0,
+            marked: false,
+            sort_index: id,
+        }
+    }
+
+    #[test]
+    fn a_chain_maps_its_steps_and_the_channel_its_questions_went_to() {
+        use crate::chain::{ChainKey, StepState};
+        let wire = fixture_chain();
+        let chain = chain(&wire, &[named(1, "general"), named(36, "kitchen")]);
+        assert_eq!(chain.key, ChainKey(429));
+        assert_eq!(chain.began, datetime!(2026-11-30 11:15:40 UTC));
+        assert_eq!(chain.asked_in.as_deref(), Some("kitchen"));
+        let mut states = Vec::new();
+        for step in &chain.steps {
+            states.push((step.id, step.parent, step.agent, step.state));
+        }
+        assert_eq!(
+            states,
+            vec![
+                (429, None, AgentId(1), StepState::Waiting),
+                (430, Some(429), AgentId(3), StepState::Answered),
+                (432, Some(429), AgentId(10), StepState::Working),
+            ]
+        );
+    }
+
+    #[test]
+    fn questions_in_the_chains_own_or_several_channels_name_none() {
+        let mut wire = fixture_chain();
+        let channels = [named(1, "general"), named(36, "kitchen")];
+        wire.steps[2].surface_id = v3::SurfaceId(1);
+        assert_eq!(chain(&wire, &channels).asked_in, None);
+        wire.steps[1].surface_id = v3::SurfaceId(1);
+        assert_eq!(chain(&wire, &channels).asked_in, None);
+    }
+
+    #[test]
+    fn a_done_step_reads_its_outcome() {
+        use crate::chain::StepState;
+        let mut wire = fixture_chain();
+        wire.steps[1].outcome = Some(v3::StepOutcome::Silent);
+        wire.steps[2].state = v3::StepState::Done;
+        wire.steps[2].outcome = None;
+        let chain = chain(&wire, &[]);
+        assert_eq!(chain.steps[1].state, StepState::Silent);
+        assert_eq!(chain.steps[2].state, StepState::Done);
     }
 
     #[test]

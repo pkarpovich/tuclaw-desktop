@@ -10,6 +10,7 @@ use tuclaw_core::v3::{
     ContextWindow, RowKind, Run, RunDetail, Step, StepKind, StepRow, ToolStatus, Usage,
 };
 
+use crate::chain::ChainKey;
 use crate::control::{button, row_button};
 use crate::icon::{Glyph, icon, spinner};
 use crate::live::tool_detail;
@@ -39,6 +40,7 @@ impl Owner {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Disclosure {
+    Chain(ChainKey),
     Log(MessageId),
     Inspect(MessageId),
     Group(Owner, i64),
