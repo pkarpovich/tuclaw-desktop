@@ -11,6 +11,7 @@ pub mod composer;
 pub mod control;
 pub mod failure;
 pub mod feed;
+pub mod files;
 pub mod form;
 pub mod icon;
 pub mod inspector;

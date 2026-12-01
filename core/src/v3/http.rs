@@ -1,9 +1,12 @@
 use std::time::Duration;
 
+use futures::FutureExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::future::BoxFuture;
+use futures::future::ready;
 use futures::{SinkExt, StreamExt};
 use reqwest::header::CONTENT_TYPE;
+use reqwest::multipart::{Form, Part};
 use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -15,7 +18,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use super::dto::{ClientMessageId, Seq};
+use super::dto::{ClientMessageId, FilePart, Seq};
 use super::frames::{ClientFrame, Frame, decode, encode};
 use super::runtime::{handle, spawn};
 use super::transport::{ApiError, Body, Connection, Method, PublicUrl, Request, Transport};
@@ -25,6 +28,7 @@ const CLIENT_MESSAGE_ID: &str = "X-Client-Message-Id";
 const PUBLIC_TIMEOUT: Duration = Duration::from_secs(20);
 const PUBLIC_LIMIT: usize = 16 * 1024 * 1024;
 const VOICE_TIMEOUT: Duration = Duration::from_secs(180);
+const FILES_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -181,6 +185,10 @@ impl Transport for HttpTransport {
             Body::Empty => builder,
             Body::Json(json) => builder.json(&json),
             Body::Image { kind, bytes } => builder.header(CONTENT_TYPE, kind.mime()).body(bytes),
+            Body::Files { message, files } => match files_form(&message, files) {
+                Ok(form) => builder.timeout(FILES_TIMEOUT).multipart(form),
+                Err(error) => return ready(Err(error)).boxed(),
+            },
             Body::Voice {
                 kind,
                 bytes,
@@ -227,6 +235,27 @@ impl Transport for HttpTransport {
             Ok(Connection { frames, control })
         })
     }
+}
+
+fn files_form(message: &Value, files: Vec<FilePart>) -> Result<Form, ApiError> {
+    let invalid = |error: reqwest::Error| ApiError::Invalid(error.to_string());
+    let mut form = Form::new().part(
+        "message",
+        Part::text(message.to_string())
+            .mime_str("application/json")
+            .map_err(invalid)?,
+    );
+    for FilePart { name, mime, bytes } in files {
+        let mut part = Part::bytes(bytes);
+        if let Some(name) = name {
+            part = part.file_name(name);
+        }
+        if let Some(mime) = mime {
+            part = part.mime_str(&mime).map_err(invalid)?;
+        }
+        form = form.part("file", part);
+    }
+    Ok(form)
 }
 
 async fn answer(sent: reqwest::Result<Response>) -> Result<Value, ApiError> {
@@ -494,6 +523,61 @@ mod tests {
         );
         assert_eq!(requests[0].content_type.as_deref(), Some("audio/mp4"));
         assert_eq!(requests[0].client_message_id.as_deref(), Some("0f8e-voice"));
+        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer s3cret"));
+    }
+
+    #[test]
+    fn a_post_with_files_is_multipart_with_the_post_and_each_file() {
+        let daemon = FakeDaemon::start();
+        daemon.route(
+            "POST",
+            "/api/v3/surfaces/4/messages",
+            json_reply(
+                202,
+                r#"{"message_id": 9302, "input_id": 78, "agent_id": 3}"#,
+            ),
+        );
+        let post = Post {
+            text: "что на скриншоте?".into(),
+            addressed_agent_id: None,
+            client_message_id: ClientMessageId("0f8e-files".into()),
+            reply_to_message_id: None,
+        };
+        let files = vec![
+            FilePart {
+                name: Some("notes.txt".into()),
+                mime: Some("text/plain".into()),
+                bytes: b"first line".to_vec(),
+            },
+            FilePart {
+                name: None,
+                mime: None,
+                bytes: b"no name".to_vec(),
+            },
+        ];
+        let posted = within(client(&daemon).post_files(SurfaceId(4), &post, files))
+            .expect("the files are posted");
+        assert_eq!(posted.message_id, MessageId(9302));
+        let requests = daemon.requests();
+        let content_type = requests[0].content_type.clone().expect("a content type");
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary="),
+            "{content_type}"
+        );
+        let body = &requests[0].body;
+        assert!(body.contains("name=\"message\""), "{body}");
+        assert!(
+            body.contains("\"client_message_id\":\"0f8e-files\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("name=\"file\"; filename=\"notes.txt\""),
+            "{body}"
+        );
+        assert!(body.contains("Content-Type: text/plain"), "{body}");
+        assert!(body.contains("first line"), "{body}");
+        assert!(body.contains("no name"), "{body}");
+        assert_eq!(body.matches("name=\"file\"").count(), 2);
         assert_eq!(requests[0].authorization.as_deref(), Some("Bearer s3cret"));
     }
 

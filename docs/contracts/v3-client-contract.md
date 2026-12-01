@@ -512,3 +512,37 @@ Agreed 2026-12-01 with the desktop. A chain is a piece of work that one message 
 Fixtures: `testdata/v3/frames/chain_updated.json`, `testdata/v3/messages_page_chains.json`; `messages_page.json` and `messages_page_voice.json` gain `"chains": []`.
 
 Additive: a client that ignores the field and the frame sees no change.
+
+## v3.19 additions: images and files on a message
+
+Agreed 2026-12-01 with the desktop. A client sends a message with images and files; the agent that answers can read them.
+
+**Sending.** `POST /surfaces/{id}/messages` also takes `Content-Type: multipart/form-data`:
+
+- one part named `message`: the JSON body of the plain post (`text`, `client_message_id`, `addressed_agent_id`, `reply_to_message_id`);
+- 1 to 10 parts named `file`: the bytes, with an optional `filename` and an optional `Content-Type`.
+
+`text` may be empty when the request has a file. The answer is the `202` of the plain post, and the post is idempotent in the same way: a retry with the same `client_message_id` answers with the first ids and stores nothing again. The message, its attachments and its wake are stored together or not at all.
+
+Errors, each with a `message` a client can show: `400 invalid_request` for a request with no `message` part, a `message` part that is not the JSON object, an empty file, more than 10 files, or no text and no file; `413 too_large` for a file over 20 MiB.
+
+**Reading.** An entry of a message's `attachments` is now
+
+```json
+{"id": 2114, "kind": "image", "mime": "image/png", "size_bytes": 482113, "duration_ms": null,
+ "name": "Screenshot 2026-12-01.png", "width": 2880, "height": 1800}
+```
+
+- `kind`: `voice`, `image` or `file`. The server decides it from the bytes: PNG, JPEG, GIF and WebP are `image`, everything else is `file`. A client must accept an unknown kind.
+- `mime`: for an image, what the bytes are. For a file, the part's `Content-Type` when it was sent, else what the server found, else `application/octet-stream`.
+- `name`: the part's file name, or `null` (a voice message has none, and a client may send a file without one).
+- `width`, `height`: an image's size in pixels, or `null` when the server could not read it (WebP, a damaged image) and for the other kinds.
+- The three new fields are present on every attachment, `null` where they do not apply.
+- `attachments` with `image` and `file` may stand on a message of any author. In this version only user messages carry them.
+- `message.text` holds what the user typed and nothing about the attachments.
+
+`GET /attachments/{id}` serves an image or a file as it serves a voice original, `Range` included, and adds `Content-Disposition: inline; filename="..."` when the attachment has a name.
+
+Fixtures: `testdata/v3/post_message_files.txt` (a multipart request), `testdata/v3/messages_page_files.json`, `testdata/v3/frames/message_created_files.json`; the fixtures that show a voice attachment gain `"name": null, "width": null, "height": null`.
+
+Additive for a client that sends no files. A client that reads `attachments` sees three more keys.

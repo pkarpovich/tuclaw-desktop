@@ -33,6 +33,9 @@ pub(crate) fn fixture(name: &str) -> &'static str {
         "surface_updated" => include_str!("../../testdata/v3/frames/surface_updated.json"),
         "groups_changed" => include_str!("../../testdata/v3/frames/groups_changed.json"),
         "chain_updated" => include_str!("../../testdata/v3/frames/chain_updated.json"),
+        "message_created_files" => {
+            include_str!("../../testdata/v3/frames/message_created_files.json")
+        }
         other => panic!("no fixture {other}"),
     }
 }

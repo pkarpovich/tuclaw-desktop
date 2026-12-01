@@ -1,6 +1,7 @@
 use tuclaw_core::model::{
-    Agent, AgentId, AgentStatus, Author, Channel, ChannelId, ChannelKind, Choice, Message,
-    MessageId, Picture, RecordingId, RunOutcome, RunRef, Span, Suggestions, Voice, Weight,
+    Agent, AgentId, AgentStatus, Attached, AttachedKind, Author, Channel, ChannelId, ChannelKind,
+    Choice, FileId, Message, MessageId, Picture, RecordingId, RunOutcome, RunRef, Span,
+    Suggestions, Voice, Weight,
 };
 use tuclaw_core::v3;
 
@@ -236,11 +237,36 @@ pub fn message(message: &v3::Message) -> Message {
         body: vec![Span::Text(text.to_string())],
         sent_at: message.created_at,
         voice,
+        attachments: attached(&message.attachments),
         run: run_ref(message),
         weight: weight(message),
         reply_to: message.reply_to_message_id.map(message_id),
         suggestions: message.suggested_replies.as_ref().map(suggestions),
     }
+}
+
+fn attached(attachments: &[v3::Attachment]) -> Vec<Attached> {
+    let mut shown = Vec::new();
+    for attachment in attachments {
+        let kind = match attachment.kind {
+            v3::AttachmentKind::Image => AttachedKind::Image {
+                width: attachment.width,
+                height: attachment.height,
+            },
+            v3::AttachmentKind::File => AttachedKind::File,
+            v3::AttachmentKind::Voice => continue,
+            v3::AttachmentKind::Unknown => continue,
+        };
+        let v3::AttachmentId(id) = attachment.id;
+        shown.push(Attached {
+            id: FileId(id),
+            kind,
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            size: attachment.size_bytes,
+        });
+    }
+    shown
 }
 
 pub fn suggestions(replies: &v3::SuggestedReplies) -> Suggestions {
@@ -325,6 +351,9 @@ fn voice(attachments: &[v3::Attachment]) -> Option<Voice> {
             mime,
             size_bytes: _,
             duration_ms,
+            name: _,
+            width: _,
+            height: _,
         } = attachment;
         match kind {
             v3::AttachmentKind::Voice => {
@@ -334,6 +363,8 @@ fn voice(attachments: &[v3::Attachment]) -> Option<Voice> {
                     duration: duration_ms.map(Duration::from_millis),
                 });
             }
+            v3::AttachmentKind::Image => {}
+            v3::AttachmentKind::File => {}
             v3::AttachmentKind::Unknown => {}
         }
     }
@@ -454,6 +485,18 @@ pub fn peak_directory(source: &Source) -> Option<PathBuf> {
             .join("Caches")
             .join("tuclaw-desktop")
             .join("waveforms")
+            .join(source_key(source)),
+    )
+}
+
+pub fn file_directory(source: &Source) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("tuclaw-desktop")
+            .join("files")
             .join(source_key(source)),
     )
 }

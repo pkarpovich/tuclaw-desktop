@@ -748,6 +748,10 @@ pub struct RunSummary {
 pub enum AttachmentKind {
     /// A voice recording the message's text transcribes.
     Voice,
+    /// A PNG, JPEG, GIF or WebP picture (v3.19).
+    Image,
+    /// Any other file (v3.19).
+    File,
     /// A value this build does not know.
     #[serde(other)]
     Unknown,
@@ -779,6 +783,26 @@ pub struct Attachment {
     /// Its length, when known.
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// The file name it was sent with; `None` for a voice message or a file sent without one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// An image's width in pixels, when the daemon could read it.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// An image's height in pixels, when the daemon could read it.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// One file of a post with files (v3.19): a `file` part of the multipart body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePart {
+    /// The file name, sent as the part's `filename`.
+    pub name: Option<String>,
+    /// The media type, sent as the part's `Content-Type` when known.
+    pub mime: Option<String>,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// One message of a surface.
@@ -1509,6 +1533,42 @@ mod tests {
         assert_eq!(runs[1].outcome, Outcome::Failed);
         assert_eq!(runs[1].error.as_deref(), Some("agent silent"));
         assert_eq!(runs[2].error, None);
+    }
+
+    #[test]
+    fn images_and_files_decode_with_their_name_and_size() {
+        let page: MessagesPage =
+            serde_json::from_str(include_str!("../../testdata/v3/messages_page_files.json"))
+                .unwrap();
+        let attachments = &page.messages[0].attachments;
+        assert_eq!(
+            attachments[0],
+            Attachment {
+                id: AttachmentId(2114),
+                kind: AttachmentKind::Image,
+                mime: "image/png".into(),
+                size_bytes: 482_113,
+                duration_ms: None,
+                name: Some("Screenshot 2026-12-01.png".into()),
+                width: Some(2880),
+                height: Some(1800),
+            }
+        );
+        assert_eq!(attachments[1].kind, AttachmentKind::File);
+        assert_eq!(attachments[1].name.as_deref(), Some("invoice.pdf"));
+        assert_eq!(attachments[1].width, None);
+        let voice: MessagesPage =
+            serde_json::from_str(include_str!("../../testdata/v3/messages_page_voice.json"))
+                .unwrap();
+        let recording = &voice.messages[0].attachments[0];
+        assert_eq!(recording.kind, AttachmentKind::Voice);
+        assert_eq!((recording.name.as_ref(), recording.width), (None, None));
+        let unknown: Attachment = serde_json::from_str(
+            r#"{"id": 9, "kind": "sticker", "mime": "image/webp", "size_bytes": 10}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.kind, AttachmentKind::Unknown);
+        assert_eq!(unknown.name, None);
     }
 
     #[test]

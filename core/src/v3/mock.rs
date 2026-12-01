@@ -27,11 +27,11 @@ use super::client::AvatarOwner;
 use super::dto::{
     Agent, AgentId, AgentRun, AgentState, Attachment, AttachmentId, AttachmentKind, Author,
     AuthorKind, AvatarSet, AvatarUrl, Binding, Chain, ChainState, Channel, ClientMessageId,
-    ContextUsage, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message, MessageId,
-    MessageKind, MessagesPage, Mirror, Outcome, Placement, Post, Posted, ReadAnswer, ReplyPost,
-    Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary, Schedule, ScheduleKind, Seq,
-    StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun,
-    TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
+    ContextUsage, FilePart, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message,
+    MessageId, MessageKind, MessagesPage, Mirror, Outcome, Placement, Post, Posted, ReadAnswer,
+    ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary, Schedule,
+    ScheduleKind, Seq, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun,
+    Task, TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
 };
 use super::frames::{
     AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, InputClaimed,
@@ -573,6 +573,7 @@ impl Transport for MockTransport {
 }
 
 const VOICE_LIMIT: usize = 20 * 1024 * 1024;
+const FILE_COUNT: usize = 10;
 const NAME_LIMIT: usize = 64;
 const VOICE_ATTACHMENTS: i64 = 100;
 const VOICE_TRANSCRIPT: &str = "Что нового за сегодня?";
@@ -601,6 +602,36 @@ fn answer_text() -> String {
         "| сливки | 5 |",
     ]
     .join("\n")
+}
+
+fn picture_kind(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let size = match (bytes.get(16..20), bytes.get(20..24)) {
+            (Some(width), Some(height)) => Some((
+                u32::from_be_bytes(width.try_into().ok()?),
+                u32::from_be_bytes(height.try_into().ok()?),
+            )),
+            _ => None,
+        };
+        return Some(("image/png", size));
+    }
+    if bytes.starts_with(b"GIF8") {
+        let size = match (bytes.get(6..8), bytes.get(8..10)) {
+            (Some(width), Some(height)) => Some((
+                u32::from(u16::from_le_bytes(width.try_into().ok()?)),
+                u32::from(u16::from_le_bytes(height.try_into().ok()?)),
+            )),
+            _ => None,
+        };
+        return Some(("image/gif", size));
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(("image/jpeg", None));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        return Some(("image/webp", None));
+    }
+    None
 }
 
 fn run_script(begin: Begin) -> Vec<Script> {
@@ -1064,6 +1095,9 @@ impl World {
                 mime: "audio/ogg".into(),
                 size_bytes: u64::try_from(TONE.len()).unwrap_or(u64::MAX),
                 duration_ms: Some(3006),
+                name: None,
+                width: None,
+                height: None,
             }],
             suggested_replies: None,
         };
@@ -1417,9 +1451,75 @@ impl World {
             mime: kind.mime().into(),
             size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             duration_ms: None,
+            name: None,
+            width: None,
+            height: None,
         };
         self.media.insert(id, Media::Owned(bytes));
         to_json(&self.accept(surface, post, vec![attachment])?)
+    }
+
+    fn post_files(
+        &mut self,
+        surface: SurfaceId,
+        message: Value,
+        files: Vec<FilePart>,
+    ) -> Result<Value, ApiError> {
+        let Ok(post) = serde_json::from_value::<Post>(message) else {
+            return Err(ApiError::Invalid("the message part is not the post".into()));
+        };
+        if files.len() > FILE_COUNT {
+            return Err(ApiError::Invalid("a message takes at most 10 files".into()));
+        }
+        if files.is_empty() && post.text.trim().is_empty() {
+            return Err(ApiError::Invalid(
+                "the message has no text and no file".into(),
+            ));
+        }
+        for file in &files {
+            if file.bytes.is_empty() {
+                return Err(ApiError::Invalid("a file is empty".into()));
+            }
+            if file.bytes.len() > VOICE_LIMIT {
+                return Err(ApiError::Refused {
+                    code: "too_large".into(),
+                    message: "a file must be at most 20971520 bytes".into(),
+                });
+            }
+        }
+        if self.posted.contains_key(&post.client_message_id) {
+            return to_json(&self.accept(surface, post, Vec::new())?);
+        }
+        let mut attachments = Vec::new();
+        for FilePart { name, mime, bytes } in files {
+            let id = AttachmentId(VOICE_ATTACHMENTS + i64::try_from(self.media.len()).unwrap_or(0));
+            let (kind, mime, width, height) = match picture_kind(&bytes) {
+                Some((found, size)) => (
+                    AttachmentKind::Image,
+                    found.to_string(),
+                    size.map(|(width, _)| width),
+                    size.map(|(_, height)| height),
+                ),
+                None => (
+                    AttachmentKind::File,
+                    mime.unwrap_or_else(|| "application/octet-stream".into()),
+                    None,
+                    None,
+                ),
+            };
+            attachments.push(Attachment {
+                id,
+                kind,
+                mime,
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                duration_ms: None,
+                name,
+                width,
+                height,
+            });
+            self.media.insert(id, Media::Owned(bytes));
+        }
+        to_json(&self.accept(surface, post, attachments)?)
     }
 
     fn accept(
@@ -2236,6 +2336,13 @@ impl World {
                 let surface = parse_surface(id)?;
                 return self.voice(surface, query, method, body);
             }
+            ["surfaces", id, "messages"] => {
+                let surface = parse_surface(id)?;
+                let (Method::Post, Body::Files { message, files }) = (method, body) else {
+                    return Err(ApiError::NotFound);
+                };
+                return self.post_files(surface, message, files);
+            }
             ["agents", id, "avatar"] => {
                 let agent = parse_agent(id)?;
                 let mut known = false;
@@ -2275,6 +2382,10 @@ impl World {
                         Body::Json(json) => self.wire(surface, agent, &json),
                         Body::Empty => Err(ApiError::Invalid("a body is required".into())),
                         Body::Image { kind: _, bytes: _ }
+                        | Body::Files {
+                            message: _,
+                            files: _,
+                        }
                         | Body::Voice {
                             kind: _,
                             bytes: _,
@@ -2292,6 +2403,10 @@ impl World {
                 Body::Image { kind: _, bytes } => self.store_avatar(owner, bytes),
                 Body::Empty
                 | Body::Json(_)
+                | Body::Files {
+                    message: _,
+                    files: _,
+                }
                 | Body::Voice {
                     kind: _,
                     bytes: _,
@@ -2305,6 +2420,10 @@ impl World {
                 }
                 Body::Json(_)
                 | Body::Image { kind: _, bytes: _ }
+                | Body::Files {
+                    message: _,
+                    files: _,
+                }
                 | Body::Voice {
                     kind: _,
                     bytes: _,
@@ -3574,6 +3693,121 @@ mod tests {
             }
         }
         assert_eq!(replayed, vec![ChainState::Open, ChainState::Closed]);
+    }
+
+    const PNG: &[u8] = include_bytes!("../../testdata/v3/media/avatar_agent.png");
+
+    fn file(name: Option<&str>, mime: Option<&str>, bytes: &[u8]) -> FilePart {
+        FilePart {
+            name: name.map(str::to_string),
+            mime: mime.map(str::to_string),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_post_with_files_stores_an_image_and_a_file_and_serves_them() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        let files = vec![
+            file(Some("shot.png"), Some("image/png"), PNG),
+            file(Some("notes.txt"), Some("text/plain"), b"first line"),
+            file(None, None, b"%PDF-1.7"),
+        ];
+        let posted =
+            block_on(client.post_files(SurfaceId(1), &post("", None), files)).expect("posted");
+        mock.play_all();
+        let mut stored = None;
+        for frame in drain(&mut connection) {
+            if let Frame::MessageCreated(created) = frame
+                && created.message.id == posted.message_id
+            {
+                stored = Some(created.message);
+            }
+        }
+        let stored = stored.expect("the message arrives");
+        assert_eq!(stored.text, "");
+        let mut kinds = Vec::new();
+        for attachment in &stored.attachments {
+            kinds.push((
+                attachment.kind,
+                attachment.mime.clone(),
+                attachment.name.clone(),
+            ));
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                (
+                    AttachmentKind::Image,
+                    "image/png".to_string(),
+                    Some("shot.png".to_string())
+                ),
+                (
+                    AttachmentKind::File,
+                    "text/plain".to_string(),
+                    Some("notes.txt".to_string())
+                ),
+                (
+                    AttachmentKind::File,
+                    "application/octet-stream".to_string(),
+                    None
+                ),
+            ]
+        );
+        assert!(stored.attachments[0].width.is_some_and(|width| width > 0));
+        let fetched = block_on(client.attachment(stored.attachments[1].id)).expect("served");
+        assert_eq!(fetched, b"first line");
+        assert!(posted.input_id.is_some());
+    }
+
+    #[test]
+    fn a_post_with_files_refuses_what_the_contract_refuses() {
+        let (_mock, client) = stepped();
+        let many = vec![file(None, None, b"x"); 11];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("eleven", None), many));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("eleven files are refused, got {refused:?}");
+        };
+        let empty = vec![file(Some("empty.txt"), None, b"")];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("empty", None), empty));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("an empty file is refused, got {refused:?}");
+        };
+        let refused = block_on(client.post_files(SurfaceId(1), &post("  ", None), Vec::new()));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("no text and no file is refused, got {refused:?}");
+        };
+        let huge = vec![FilePart {
+            name: Some("huge.bin".into()),
+            mime: None,
+            bytes: vec![0; VOICE_LIMIT + 1],
+        }];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("huge", None), huge));
+        let Err(ApiError::Refused { code, message: _ }) = refused else {
+            panic!("a file over 20 MiB is refused, got {refused:?}");
+        };
+        assert_eq!(code, "too_large");
+    }
+
+    #[test]
+    fn a_repeated_post_with_files_stores_nothing_again() {
+        let (mock, client) = stepped();
+        let once = post("скриншот", None);
+        let files = vec![file(Some("shot.png"), None, PNG)];
+        let first =
+            block_on(client.post_files(SurfaceId(1), &once, files.clone())).expect("posted");
+        let again = block_on(client.post_files(SurfaceId(1), &once, files)).expect("posted");
+        assert_eq!(first, again);
+        mock.play_all();
+        let page = block_on(client.messages(SurfaceId(1), 200)).expect("page");
+        let mut copies = 0;
+        for message in &page.messages {
+            if message.client_message_id == Some(once.client_message_id.clone()) {
+                copies += 1;
+            }
+        }
+        assert_eq!(copies, 1);
     }
 
     #[test]

@@ -91,6 +91,7 @@ impl Shell {
                 StateEvent::Alert(_) => {}
                 StateEvent::ReplyStarted => {}
                 StateEvent::ChainsChanged => {}
+                StateEvent::FilesFailed(_) => {}
             },
         );
         let built = state.clone();
