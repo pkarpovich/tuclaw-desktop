@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, ExternalPaths, FollowMode, FontWeight, IntoElement,
-    ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render, SharedString,
-    Subscription, Task, Window, canvas, div, list, prelude::*, px,
+    AnyElement, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode, FontWeight,
+    IntoElement, ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render,
+    SharedString, Subscription, Task, Window, canvas, div, list, prelude::*, px,
 };
 use time::OffsetDateTime;
 use tuclaw_core::grouping::day_title;
@@ -47,6 +47,7 @@ pub struct Feed {
     _activation: Subscription,
     _seen: Option<Task<()>>,
     _tick: Task<()>,
+    dropping: Option<Vec<String>>,
     painted: Painted,
 }
 
@@ -224,6 +225,7 @@ impl Feed {
             _activation: activation,
             _seen: None,
             _tick: tick,
+            dropping: None,
             painted: Rc::new(RefCell::new(HashMap::new())),
         }
     }
@@ -607,6 +609,9 @@ impl Feed {
 
 impl Render for Feed {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.dropping = None;
+        }
         match self.focus {
             Focus::Requested => {
                 let focus = self.composer.read(cx).focus_handle(cx);
@@ -632,7 +637,17 @@ impl Render for Feed {
             .flex_col()
             .size_full()
             .min_h(px(0.))
+            .on_drag_move(
+                cx.listener(|feed, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    let names = files::drop_names(event.drag(cx).paths());
+                    if feed.dropping.as_ref() != Some(&names) {
+                        feed.dropping = Some(names);
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|feed, paths: &ExternalPaths, _window, cx| {
+                feed.dropping = None;
                 let paths = paths.paths().to_vec();
                 feed.composer
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
@@ -646,7 +661,8 @@ impl Render for Feed {
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.body(cx))
-                    .children(self.pill(cx)),
+                    .children(self.pill(cx))
+                    .children(self.dropping.as_deref().map(files::drop_overlay)),
             )
             .child(self.composer.clone())
     }
@@ -2328,6 +2344,43 @@ mod tests {
         let tuclaw_core::model::FileId(file) = file;
         let card: &'static str = format!("message-{message}-file-{file}").leak();
         assert!(cx.debug_bounds(card).is_some(), "the file card is drawn");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[gpui::test]
+    fn files_dragged_over_the_window_show_the_drop_target_until_dropped(cx: &mut TestAppContext) {
+        let (_mock, _state, _feed, cx) = feed(cx);
+        let directory = std::env::temp_dir().join(format!("tuclaw-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let notes = directory.join("notes.txt");
+        std::fs::write(&notes, b"first line").unwrap();
+        let position = gpui::point(gpui::px(300.), gpui::px(300.));
+        let entered = || gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths(vec![notes.clone()].into()),
+        };
+        assert!(cx.debug_bounds("feed-drop").is_none());
+        cx.simulate_event(entered());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("feed-drop").is_some(),
+            "dragging shows the drop target"
+        );
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("feed-drop").is_none(),
+            "leaving the window hides it"
+        );
+        cx.simulate_event(entered());
+        cx.run_until_parked();
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-drop").is_none(), "dropping hides it");
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "and attaches the file"
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 

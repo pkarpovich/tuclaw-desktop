@@ -311,6 +311,30 @@ fn files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-files", stage.shot(window))])
 }
 
+fn dragging_files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let entered = gpui::FileDropEvent::Entered {
+        position: gpui::point(gpui::px(700.), gpui::px(400.)),
+        paths: gpui::ExternalPaths(
+            vec![
+                std::path::PathBuf::from("/Users/me/Desktop/Screenshot 2026-12-01.png"),
+                std::path::PathBuf::from("/Users/me/Downloads/report.csv"),
+            ]
+            .into(),
+        ),
+    };
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.dispatch_event(gpui::InputEvent::to_platform_input(entered), cx);
+        })
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    Ok(vec![("general-dragging", stage.shot(window))])
+}
+
 fn marked_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("General");
@@ -416,7 +440,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 10] = [
+const SCENES: [(&str, Scene); 11] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -427,6 +451,7 @@ const SCENES: [(&str, Scene); 10] = [
     ("reply and mention", reply_and_mention),
     ("open chain", open_chain),
     ("files", files),
+    ("dragging files", dragging_files),
 ];
 
 fn baselines() -> PathBuf {

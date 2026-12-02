@@ -80,6 +80,18 @@ pub fn accent() -> Hsla {
     rgb(0xb45c3c).into()
 }
 
+pub fn accent_wash() -> Hsla {
+    rgba(0xb45c3c0f).into()
+}
+
+pub fn accent_soft() -> Hsla {
+    rgba(0xb45c3c1f).into()
+}
+
+pub fn scrim() -> Hsla {
+    rgba(0xfffefdd9).into()
+}
+
 pub fn activity() -> Hsla {
     rgb(0x5c6975).into()
 }

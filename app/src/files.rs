@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, App, Div, ImageSource, IntoElement, ObjectFit, SharedString, Window, div, img,
-    prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, FontWeight, ImageSource, IntoElement,
+    ObjectFit, PathBuilder, Pixels, SharedString, Window, canvas, div, img, point, prelude::*, px,
 };
 use tuclaw_core::model::{Attached, AttachedKind, FileId, Message, MessageId};
 
@@ -265,9 +267,170 @@ pub fn chips(picked: &[Picked], on_remove: OnRemove) -> Option<Div> {
     Some(row)
 }
 
+const DASH: f32 = 8.;
+const GAP: f32 = 4.;
+const CORNER: f32 = 12.;
+const MARCH: Duration = Duration::from_millis(900);
+
+pub fn drop_names(paths: &[PathBuf]) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in paths {
+        names.push(file_name(path));
+    }
+    names
+}
+
+pub fn drop_title(count: usize) -> String {
+    match count {
+        1 => "Drop to attach 1 file".to_string(),
+        count => format!("Drop to attach {count} files"),
+    }
+}
+
+pub fn drop_summary(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} and {} more", rest.len()),
+    }
+}
+
+pub fn drop_overlay(names: &[String]) -> Div {
+    let frame = div()
+        .absolute()
+        .top(px(12.))
+        .left(px(12.))
+        .right(px(12.))
+        .bottom(px(12.))
+        .rounded(px(CORNER))
+        .bg(theme::accent_wash())
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .with_animation(
+                    "feed-drop-march",
+                    Animation::new(MARCH).repeat(),
+                    |frame, phase| {
+                        frame.child(
+                            canvas(
+                                |_bounds, _window, _cx| {},
+                                move |bounds, _state, window, _cx| march(bounds, phase, window),
+                            )
+                            .size_full(),
+                        )
+                    },
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(64.))
+                        .mb(px(4.))
+                        .rounded_full()
+                        .bg(theme::accent_soft())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Glyph::Attach, px(28.), theme::accent())),
+                )
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(SharedString::from(drop_title(names.len()))),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_soft())
+                        .child(SharedString::from(drop_summary(names))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_label())
+                        .child("Up to 10 files, 20 MB each. They wait above the message until you send."),
+                ),
+        );
+    div()
+        .debug_selector(|| "feed-drop".to_string())
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(theme::scrim())
+        .child(frame)
+}
+
+fn march(bounds: Bounds<Pixels>, phase: f32, window: &mut Window) {
+    let corner = px(CORNER);
+    let left = bounds.left() + px(1.);
+    let right = bounds.right() - px(1.);
+    let top = bounds.top() + px(1.);
+    let bottom = bounds.bottom() - px(1.);
+    let radii = point(corner, corner);
+    let start = point(left + corner + px((DASH + GAP) * phase), top);
+    let mut border = PathBuilder::stroke(px(2.)).dash_array(&[px(DASH), px(GAP)]);
+    border.move_to(start);
+    border.line_to(point(right - corner, top));
+    border.arc_to(radii, px(0.), false, true, point(right, top + corner));
+    border.line_to(point(right, bottom - corner));
+    border.arc_to(radii, px(0.), false, true, point(right - corner, bottom));
+    border.line_to(point(left + corner, bottom));
+    border.arc_to(radii, px(0.), false, true, point(left, bottom - corner));
+    border.line_to(point(left, top + corner));
+    border.arc_to(radii, px(0.), false, true, point(left + corner, top));
+    border.line_to(start);
+    let Ok(path) = border.build() else {
+        return;
+    };
+    window.paint_path(path, theme::accent());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_names_its_files() {
+        let names = |list: &[&str]| {
+            let mut owned = Vec::new();
+            for name in list {
+                owned.push(name.to_string());
+            }
+            owned
+        };
+        assert_eq!(drop_summary(&names(&["shot.png"])), "shot.png");
+        assert_eq!(
+            drop_summary(&names(&["shot.png", "report.csv"])),
+            "shot.png and report.csv"
+        );
+        assert_eq!(
+            drop_summary(&names(&["a.png", "b.png", "c.png", "d.png"])),
+            "a.png, b.png and 2 more"
+        );
+        assert_eq!(drop_title(1), "Drop to attach 1 file");
+        assert_eq!(drop_title(3), "Drop to attach 3 files");
+        assert_eq!(
+            drop_names(&[PathBuf::from("/Users/me/Desktop/shot.png")]),
+            names(&["shot.png"])
+        );
+    }
 
     #[test]
     fn sizes_read_in_bytes_kilobytes_and_megabytes() {

@@ -672,6 +672,7 @@ impl Composer {
             }),
         );
         let status = self.files_status(cx);
+        let dropping = cx.has_active_drag();
         div()
             .on_action(cx.listener(Self::toggle_talk))
             .capture_action(cx.listener(Self::up))
@@ -694,12 +695,23 @@ impl Composer {
                     .rounded(px(14.))
                     .bg(theme::raised())
                     .border_1()
-                    .border_color(theme::border())
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(2.), theme::shadow())
-                            .blur_radius(px(10.))
-                            .spread_radius(px(-4.)),
-                    ])
+                    .border_color(if dropping {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .shadow(if dropping {
+                        vec![
+                            BoxShadow::new(px(0.), px(0.), theme::accent_soft())
+                                .spread_radius(px(4.)),
+                        ]
+                    } else {
+                        vec![
+                            BoxShadow::new(px(0.), px(2.), theme::shadow())
+                                .blur_radius(px(10.))
+                                .spread_radius(px(-4.)),
+                        ]
+                    })
                     .child(
                         div()
                             .flex()
@@ -747,11 +759,20 @@ impl Composer {
                                     .w(px(30.))
                                     .h(px(30.))
                                     .rounded(px(8.))
+                                    .when(dropping, |button| button.bg(theme::accent_soft()))
                                     .hover(|style| style.bg(theme::sunken()))
                                     .on_click(cx.listener(|composer, _event, _window, cx| {
                                         composer.pick_files(cx)
                                     }))
-                                    .child(icon(Glyph::Attach, px(16.), theme::text_secondary())),
+                                    .child(icon(
+                                        Glyph::Attach,
+                                        px(16.),
+                                        if dropping {
+                                            theme::accent()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    )),
                             )
                             .child(tool(Glyph::Emoji))
                             .child(tool(Glyph::Format))
