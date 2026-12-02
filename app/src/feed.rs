@@ -2338,7 +2338,7 @@ mod tests {
             state
                 .send_draft(
                     crate::state::Draft {
-                        body: "смотри".to_string(),
+                        body: "look".to_string(),
                         addressed: None,
                         files: vec![crate::files::Picked {
                             name: "huge.bin".to_string(),
@@ -2405,11 +2405,11 @@ mod tests {
     fn a_post_joined_into_the_running_turn_leaves_one_run_card(cx: &mut TestAppContext) {
         let (mock, state, feed, cx) = feed(cx);
         state.update(cx, |state, cx| {
-            state.send("Лисички?".to_string(), cx).expect("queued")
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
         });
         mock.join_next_post();
         state.update(cx, |state, cx| {
-            state.send("окей?".to_string(), cx).expect("queued")
+            state.send("okay?".to_string(), cx).expect("queued")
         });
         cx.run_until_parked();
         mock.pump_control();

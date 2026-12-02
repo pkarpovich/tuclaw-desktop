@@ -284,7 +284,7 @@ fn files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     stage.update(|state, cx| {
         sent = state.send_draft(
             Draft {
-                body: "что на скриншоте и в счете?".to_string(),
+                body: "what is on the screenshot and in the invoice?".to_string(),
                 addressed: None,
                 files: vec![shot, invoice],
             },

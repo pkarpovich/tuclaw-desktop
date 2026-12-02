@@ -3793,7 +3793,7 @@ mod tests {
     #[test]
     fn a_repeated_post_with_files_stores_nothing_again() {
         let (mock, client) = stepped();
-        let once = post("скриншот", None);
+        let once = post("screenshot", None);
         let files = vec![file(Some("shot.png"), None, PNG)];
         let first =
             block_on(client.post_files(SurfaceId(1), &once, files.clone())).expect("posted");
@@ -3859,9 +3859,10 @@ mod tests {
     fn a_joining_post_is_claimed_into_the_running_turn() {
         let (mock, client) = stepped();
         let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
-        let first = block_on(client.post(SurfaceId(1), &post("Лисички?", None))).expect("posted");
+        let first =
+            block_on(client.post(SurfaceId(1), &post("Chanterelles?", None))).expect("posted");
         mock.join_next_post();
-        let second = block_on(client.post(SurfaceId(1), &post("окей?", None))).expect("posted");
+        let second = block_on(client.post(SurfaceId(1), &post("okay?", None))).expect("posted");
         assert!(mock.play_all() > 10);
         let frames = drain(&mut connection);
         assert_eq!(
@@ -3906,7 +3907,7 @@ mod tests {
         let (mock, client) = stepped();
         let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
         mock.join_next_post();
-        block_on(client.post(SurfaceId(1), &post("Лисички?", None))).expect("posted");
+        block_on(client.post(SurfaceId(1), &post("Chanterelles?", None))).expect("posted");
         mock.play_all();
         let mut claims = 0;
         let mut starts = 0;

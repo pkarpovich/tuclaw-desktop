@@ -4093,11 +4093,11 @@ mod tests {
             })
         });
         let huge = vec![0u8; crate::files::LIMIT + 1];
-        send_files(&state, cx, "смотри", vec![picked("huge.bin", &huge)]);
+        send_files(&state, cx, "look", vec![picked("huge.bin", &huge)]);
         cx.run_until_parked();
         let failures = failures.borrow();
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].text, "смотри");
+        assert_eq!(failures[0].text, "look");
         assert_eq!(failures[0].files.len(), 1);
         assert!(
             failures[0].reason.contains("20971520"),
@@ -4301,9 +4301,9 @@ mod tests {
         };
         JoinedTurn {
             accepted_first: wire_accepted(5567),
-            asked_first: wire_message(head + 1, user(14899, "Лисички?")),
+            asked_first: wire_message(head + 1, user(14899, "Chanterelles?")),
             accepted_second: wire_accepted(5568),
-            asked_second: wire_message(head + 2, user(14900, "окей?")),
+            asked_second: wire_message(head + 2, user(14900, "okay?")),
             started: wire_run(
                 head + 3,
                 "run.started",
@@ -4320,7 +4320,7 @@ mod tests {
                     "id": 14901, "surface_id": 1, "kind": "answer",
                     "author": {"kind": "agent", "agent_id": 1},
                     "reply_to_message_id": 14899,
-                    "text": "Со сливками.", "run_id": JOINED_RUN, "origin": "user",
+                    "text": "With cream.", "run_id": JOINED_RUN, "origin": "user",
                     "created_at": "2026-10-03T16:00:31Z"
                 }),
             ),
@@ -4388,11 +4388,11 @@ mod tests {
     fn a_claim_replayed_after_a_reconnect_ends_the_queued_post(cx: &mut TestAppContext) {
         let (mock, state) = loaded(cx);
         state.update(cx, |state, cx| {
-            state.send("Лисички?".to_string(), cx).expect("queued")
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
         });
         mock.join_next_post();
         state.update(cx, |state, cx| {
-            state.send("окей?".to_string(), cx).expect("queued")
+            state.send("okay?".to_string(), cx).expect("queued")
         });
         cx.run_until_parked();
         mock.pump_control();
@@ -4423,7 +4423,7 @@ mod tests {
     fn a_post_whose_run_ended_offline_leaves_no_queued_card(cx: &mut TestAppContext) {
         let (mock, state) = loaded(cx);
         state.update(cx, |state, cx| {
-            state.send("Лисички?".to_string(), cx).expect("queued")
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
         });
         cx.run_until_parked();
         mock.pump_control();

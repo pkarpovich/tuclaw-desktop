@@ -424,9 +424,9 @@ fn a_reconnect_with_the_last_seq_applies_nothing_twice() {
 fn a_joined_post_ends_in_the_one_run_that_answers_both() {
     let mock = stepped();
     let mut session = Session::start(&mock, vec![SurfaceId(1)]);
-    session.post(SurfaceId(1), "Лисички появились, что приготовить?");
+    session.post(SurfaceId(1), "Chanterelles are in, what should I cook?");
     mock.join_next_post();
-    session.post(SurfaceId(1), "окей?");
+    session.post(SurfaceId(1), "okay?");
     session.step(4);
     assert_eq!(session.queued.len(), 2);
     session.play();
@@ -442,9 +442,9 @@ fn a_joined_post_ends_in_the_one_run_that_answers_both() {
 fn a_claim_replayed_after_a_reconnect_ends_the_queued_post() {
     let mock = stepped();
     let mut session = Session::start(&mock, vec![SurfaceId(1)]);
-    session.post(SurfaceId(1), "Лисички появились, что приготовить?");
+    session.post(SurfaceId(1), "Chanterelles are in, what should I cook?");
     mock.join_next_post();
-    session.post(SurfaceId(1), "окей?");
+    session.post(SurfaceId(1), "okay?");
     session.step(4);
     assert_eq!(session.queued.len(), 2);
     mock.disconnect_all();

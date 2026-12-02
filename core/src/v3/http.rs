@@ -538,7 +538,7 @@ mod tests {
             ),
         );
         let post = Post {
-            text: "что на скриншоте?".into(),
+            text: "what is on the screenshot?".into(),
             addressed_agent_id: None,
             client_message_id: ClientMessageId("0f8e-files".into()),
             reply_to_message_id: None,
