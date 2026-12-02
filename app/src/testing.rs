@@ -205,3 +205,12 @@ pub fn kitchen_chain(message: tuclaw_core::model::MessageId) -> tuclaw_core::v3:
     chain.steps[2].agent_id = tuclaw_core::v3::AgentId(2);
     chain
 }
+
+#[derive(Clone, Default)]
+pub struct FakeIdle(pub Rc<std::cell::Cell<Duration>>);
+
+impl crate::attention::Idle for FakeIdle {
+    fn since_input(&self) -> Duration {
+        self.0.get()
+    }
+}

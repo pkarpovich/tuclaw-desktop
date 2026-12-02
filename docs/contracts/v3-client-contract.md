@@ -546,3 +546,22 @@ Errors, each with a `message` a client can show: `400 invalid_request` for a req
 Fixtures: `testdata/v3/post_message_files.txt` (a multipart request), `testdata/v3/messages_page_files.json`, `testdata/v3/frames/message_created_files.json`; the fixtures that show a voice attachment gain `"name": null, "width": null, "height": null`.
 
 Additive for a client that sends no files. A client that reads `attachments` sees three more keys.
+
+## v3.20 additions: what moves the read cursor, and late pushes
+
+Agreed 2026-12-03 with the desktop; Pavel agreed to the whole of it. The desktop marked messages read that nobody looked at (31% of the agents' messages since 2026-11-19 were read less than 3 s after they arrived), and the watch rang for messages the user was reading on the desktop (38% of the pushes of the 14 days before). The desktop changes how it reads; the server changes two things.
+
+**A post moves the cursor.** The user's own message moves the read cursor of its surface to itself, in the transaction that stores it, with one `surface.read` event, as `POST /surfaces/{id}/read` with that message would. The user wrote it looking at the channel, so the messages above it were seen.
+
+- It applies to `POST /surfaces/{id}/messages` (JSON and multipart) and `POST /messages/{id}/reply`.
+- It does not apply to `POST /surfaces/{id}/voice`: a voice message also comes from a device with no screen.
+- A message from Telegram moves nothing, as in v3.6.
+- The cursor still moves forward only. The marked-unread flag is cleared, as by any read.
+- This replaces "Posting does not move the cursor" in v3.6 for the posts above.
+
+**A push waits.** The server sends a push for a message 45 s after the message was stored, and sends none when the read cursor of the message's surface has reached the message by then. A message the user reads on the desktop within 45 s rings nothing on the watch. The cost: when the user is away, the watch rings 45 s later than before.
+
+- The wait is held in memory. A push whose wait a daemon restart interrupts is not sent.
+- Everything else about pushes is as in v3.11.
+
+No new field, frame or fixture. A client sees the cursor move through the `surface.read` frame it already handles.

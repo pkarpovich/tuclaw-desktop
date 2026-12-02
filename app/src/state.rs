@@ -19,6 +19,7 @@ use tuclaw_core::v3::{
 use crate::agent_settings::{
     self, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
 };
+use crate::attention::{IDLE_LIMIT, Idle, NoIdle};
 use crate::audio::{self, Pcm, PeakCache, Speaker, Waveform};
 use crate::files::{self, FileShelf, Picked};
 use crate::link::{self, Source};
@@ -220,6 +221,8 @@ pub struct AppState {
     task_runs: HashMap<v3::TaskId, Vec<v3::TaskRun>>,
     run_logs: HashMap<String, RunLog>,
     speaker: Box<dyn Speaker>,
+    idle: Box<dyn Idle>,
+    arrived: HashSet<MessageId>,
     recorder: Box<dyn Recorder>,
     pictures: Shelf,
     viewer: Option<Viewed>,
@@ -289,6 +292,8 @@ impl AppState {
             task_runs: HashMap::new(),
             run_logs: HashMap::new(),
             speaker,
+            idle: Box::new(NoIdle),
+            arrived: HashSet::new(),
             recorder: Box::new(NoRecorder),
             pictures: Shelf::new(),
             viewer: None,
@@ -316,6 +321,20 @@ impl AppState {
             requested: HashSet::new(),
             _link: None,
         }
+    }
+
+    pub fn with_idle(mut self, idle: Box<dyn Idle>) -> AppState {
+        self.idle = idle;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_idle(&mut self, idle: Box<dyn Idle>) {
+        self.idle = idle;
+    }
+
+    pub fn attentive(&self) -> bool {
+        self.window_active && self.idle.since_input() < IDLE_LIMIT
     }
 
     pub fn with_recorder(mut self, recorder: Box<dyn Recorder>) -> AppState {
@@ -663,7 +682,8 @@ impl AppState {
     pub fn is_fresh(&self, message: &Message) -> bool {
         let MessageId(raw) = message.id;
         let unseen = raw > 0 && !self.seen.contains(&message.id);
-        let past = self.divider.is_some_and(|cursor| message.id > cursor);
+        let past = self.divider.is_some_and(|cursor| message.id > cursor)
+            || self.arrived.contains(&message.id);
         let theirs = match message.weight {
             Weight::Mine => false,
             Weight::Reply => true,
@@ -673,7 +693,7 @@ impl AppState {
     }
 
     pub fn mark_seen(&mut self, messages: Vec<MessageId>, cx: &mut Context<Self>) {
-        if !self.window_active || messages.is_empty() {
+        if !self.attentive() || messages.is_empty() {
             return;
         }
         let mut newest = MessageId(0);
@@ -726,13 +746,7 @@ impl AppState {
     }
 
     fn count_unread(&mut self, message: &v3::Message, cx: &mut Context<Self>) {
-        let counted = match message.author.kind {
-            v3::AuthorKind::User => false,
-            v3::AuthorKind::Agent => true,
-            v3::AuthorKind::System => true,
-            v3::AuthorKind::Unknown => true,
-        };
-        if !counted {
+        if !counts_as_unread(message) {
             return;
         }
         let channel = link::channel_id(message.surface_id);
@@ -804,6 +818,14 @@ impl AppState {
             if candidate.id == channel {
                 candidate.unread = unread as usize;
                 candidate.replies = unread_replies as usize;
+            }
+        }
+        if self.selected == Some(channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 && message.id <= cursor {
+                    self.seen.insert(message.id);
+                }
             }
         }
     }
@@ -2576,6 +2598,7 @@ impl AppState {
             self.held = None;
             self.replying = None;
             self.seen.clear();
+            self.arrived.clear();
             self.following = true;
             self.divider = self.divider_for(channel);
             self.selected = Some(channel);
@@ -3407,7 +3430,7 @@ impl AppState {
             return;
         };
         let shown = self.selected == Some(channel);
-        if shown && self.window_active && self.following {
+        if shown && self.attentive() && self.following {
             return;
         }
         let title = match agent.and_then(|agent| self.directory_agent(link::agent_id(agent))) {
@@ -3436,11 +3459,14 @@ impl AppState {
         if shown && self.held == self.selected {
             self.held = None;
         }
-        if !(shown && self.window_active && self.following) {
+        if !(shown && self.attentive() && self.following) {
             self.count_unread(message, cx);
         }
         if !shown {
             return;
+        }
+        if counts_as_unread(message) {
+            self.arrived.insert(link::message_id(message.id));
         }
         self.close_replies(message);
         let mapped = link::message(message);
@@ -3508,6 +3534,15 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, bytes)
+}
+
+fn counts_as_unread(message: &v3::Message) -> bool {
+    match message.author.kind {
+        v3::AuthorKind::User => false,
+        v3::AuthorKind::Agent => true,
+        v3::AuthorKind::System => true,
+        v3::AuthorKind::Unknown => true,
+    }
 }
 
 fn alerting_agent(message: &v3::Message) -> Option<Option<v3::AgentId>> {

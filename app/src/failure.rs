@@ -25,7 +25,9 @@ pub fn start(config: Config) -> Startup {
             let opened = link::file_directory(&source);
             let state = AppState::new(client, source, Box::new(RodioSpeaker::default()));
             #[cfg(target_os = "macos")]
-            let state = state.with_recorder(Box::new(crate::recorder::AvRecorder::default()));
+            let state = state
+                .with_recorder(Box::new(crate::recorder::AvRecorder::default()))
+                .with_idle(Box::new(crate::attention::SystemIdle));
             let state = match peaks {
                 Some(directory) => state.with_peak_cache(PeakCache::new(directory)),
                 None => state,

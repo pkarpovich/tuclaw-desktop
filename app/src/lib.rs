@@ -1,5 +1,6 @@
 pub mod agent_settings;
 pub mod agents;
+pub mod attention;
 pub mod audio;
 pub mod automation;
 pub mod automations_panel;
