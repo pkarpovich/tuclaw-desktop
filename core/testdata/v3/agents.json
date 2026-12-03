@@ -23,15 +23,15 @@
   "avatar_url": null,
   "archived_at": null
 }, {
-  "id": 7,
-  "name": "Shopping",
-  "ident": "shopping",
-  "description": "Keeps the shopping list",
-  "bot_username": "shopping_bot",
-  "model": "sonnet",
+  "id": 5,
+  "name": "Old Bot",
+  "ident": "old_bot",
+  "description": "",
+  "bot_username": null,
+  "model": null,
   "state": "idle",
   "live_run": null,
-  "home_surface_id": 12,
+  "home_surface_id": 6,
   "avatar_url": null,
-  "archived_at": "2026-11-30T18:40:00Z"
+  "archived_at": "2026-12-03T10:00:00Z"
 }]

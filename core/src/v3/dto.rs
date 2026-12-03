@@ -1782,8 +1782,8 @@ mod tests {
     fn an_archived_agent_carries_its_time_and_a_patch_can_archive() {
         let agents: Vec<Agent> = serde_json::from_str(AGENTS).unwrap();
         assert_eq!(agents[0].archived_at, None);
-        assert_eq!(agents[2].name, "Shopping");
-        assert_eq!(agents[2].archived_at, Some(datetime!(2026-11-30 18:40 UTC)));
+        assert_eq!(agents[2].name, "Old Bot");
+        assert_eq!(agents[2].archived_at, Some(datetime!(2026-12-03 10:00 UTC)));
         let archive = AgentPatch {
             description: None,
             model: ModelChange::Keep,
