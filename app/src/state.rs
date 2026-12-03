@@ -2129,12 +2129,20 @@ impl AppState {
         }
         cx.notify();
         let request = self.client.update_agent(link::v3_agent_id(agent), &patch);
+        let wanted = patch.archived;
         cx.spawn(async move |this, cx| {
             let answer = request.await;
             this.update(cx, |state, cx| match answer {
                 Ok(updated) => {
+                    let ignored = agent_settings::archive_ignored(wanted, &updated);
                     state.store_agent(updated);
-                    state.saving = Saving::Saved;
+                    match ignored {
+                        Some(message) => {
+                            state.saving = Saving::Failed(message.clone());
+                            state.field_error = Some(FieldError { field, message });
+                        }
+                        None => state.saving = Saving::Saved,
+                    }
                     cx.notify();
                 }
                 Err(error) => {
