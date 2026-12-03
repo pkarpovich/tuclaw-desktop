@@ -100,7 +100,7 @@ impl Feed {
                 }
                 StateEvent::MessagesLoaded => {
                     feed.resync(Resync::Reset, cx);
-                    feed.list.scroll_to_end();
+                    feed.open_at_unread(cx);
                     feed.read_to_newest(cx);
                 }
                 StateEvent::MessageAppended => {
@@ -259,7 +259,41 @@ impl Feed {
         cx.notify();
     }
 
+    fn open_at_unread(&mut self, cx: &mut Context<Self>) {
+        let mut divider = None;
+        for (index, item) in self.items.iter().enumerate() {
+            if let Item::Unread(_) = item {
+                divider = Some(index);
+                break;
+            }
+        }
+        let Some(divider) = divider else {
+            self.list.scroll_to_end();
+            return;
+        };
+        self.list.scroll_to(ListOffset {
+            item_ix: divider,
+            offset_in_item: px(0.),
+        });
+        self.state
+            .update(cx, |state, _cx| state.set_following(false));
+    }
+
+    fn end_in_view(&self) -> bool {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return false;
+        };
+        let Some(bounds) = self.list.bounds_for_item(last) else {
+            return false;
+        };
+        bounds.bottom() <= self.list.viewport_bounds().bottom() + px(1.)
+    }
+
     fn watch(&mut self, cx: &mut Context<Self>) {
+        if !self.state.read(cx).following() && self.end_in_view() {
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.scrolled(true, cx);
+        }
         if !self.state.read(cx).attentive() {
             self.watched.clear();
             return;
@@ -2009,7 +2043,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn seeing_the_newest_reply_reads_the_older_ones_too(cx: &mut TestAppContext) {
+    fn seeing_the_newest_reply_leaves_an_unseen_older_one_unread(cx: &mut TestAppContext) {
         let (mock, state, _feed, cx) = feed(cx);
         state.update(cx, |state, cx| state.set_window_active(false, cx));
         let first = posted_by_jarvis(&mock, &state, cx, "First, above the view.");
@@ -2021,7 +2055,16 @@ mod tests {
         });
         cx.run_until_parked();
         let stripe: &'static str = Box::leak(format!("message-{first}-stripe").into_boxed_str());
-        assert!(cx.debug_bounds(stripe).is_none());
+        assert!(
+            cx.debug_bounds(stripe).is_some(),
+            "the older one is still new"
+        );
+        assert_eq!(served_unread(&mock), 2, "the cursor stays before it");
+        state.update(cx, |state, cx| {
+            state.mark_seen(vec![tuclaw_core::model::MessageId(first)], cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 0);
         assert_eq!(unread_of(&state, cx, "General"), 0);
     }
 

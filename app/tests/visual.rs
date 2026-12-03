@@ -335,6 +335,39 @@ fn dragging_files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-dragging", stage.shot(window))])
 }
 
+fn many_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("Smart Home");
+    let window = stage.open();
+    stage.update(|state, cx| state.set_window_active(false, cx));
+    for step in 1..=12 {
+        stage.mock.agent_posts(
+            SurfaceId(1),
+            AgentId(1),
+            &format!(
+                "Step {step} of the migration is done: the service restarted, its health check passed and the logs are clean."
+            ),
+        );
+    }
+    stage.deliver();
+    let (before, _replies, _marked) = stage.counts("General");
+    if before != 12 {
+        return Err(format!(
+            "General before opening: {before} unread, expected 12"
+        ));
+    }
+    stage.update(|state, cx| state.set_window_active(true, cx));
+    stage.select("General");
+    stage.wait(Duration::from_secs(3));
+    let (after, _replies, _marked) = stage.counts("General");
+    if after == 0 || after >= 12 {
+        return Err(format!(
+            "General three seconds after opening: {after} unread, expected the top ones read and the rest still unread"
+        ));
+    }
+    Ok(vec![("general-many-unread", stage.shot(window))])
+}
+
 fn marked_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("General");
@@ -440,7 +473,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 11] = [
+const SCENES: [(&str, Scene); 12] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -452,6 +485,7 @@ const SCENES: [(&str, Scene); 11] = [
     ("open chain", open_chain),
     ("files", files),
     ("dragging files", dragging_files),
+    ("many unread", many_unread),
 ];
 
 fn baselines() -> PathBuf {
