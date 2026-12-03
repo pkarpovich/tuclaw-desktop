@@ -7,7 +7,7 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use tuclaw_core::model::ChannelId;
 use tuclaw_core::v3::{self, GroupId};
 
-use crate::control::{button, row_button};
+use crate::control::{Size, Tone, action, button, row_button};
 use crate::form::field_frame;
 use crate::icon::{Glyph, icon};
 use crate::link;
@@ -229,20 +229,17 @@ impl ChannelsView {
             ));
         if self.deleting == Some(id) {
             row.child(
-                button(format!("group-delete-confirm-{raw}"))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(theme::accent())
-                    .text_color(theme::chip_text())
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.deleting = None;
-                        view.state
-                            .update(cx, |state, cx| state.delete_group(id, cx));
-                    }))
-                    .child("Delete group"),
+                action(
+                    format!("group-delete-confirm-{raw}"),
+                    Tone::Primary,
+                    Size::Small,
+                )
+                .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.deleting = None;
+                    view.state
+                        .update(cx, |state, cx| state.delete_group(id, cx));
+                }))
+                .child("Delete group"),
             )
         } else {
             row.child(self.tool(

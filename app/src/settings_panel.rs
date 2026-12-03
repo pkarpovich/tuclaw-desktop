@@ -8,7 +8,7 @@ use tuclaw_core::model::{AgentId, AgentStatus};
 use tuclaw_core::v3::{self, Role};
 
 use crate::agent_settings::{Archiving, Field, Joinable, Saving, Settings, Toast, TopicRow};
-use crate::control::{self, AvatarSize, Face, avatar, button, row_button};
+use crate::control::{self, AvatarSize, Face, Size, Tone, action, avatar, button, row_button};
 use crate::form::{error_line, field_frame, label, saving_label, upload_failure};
 use crate::icon::{Glyph, icon};
 use crate::people::People;
@@ -809,15 +809,8 @@ impl SettingsPanel {
                             .flex()
                             .gap(px(8.))
                             .child(
-                                button("settings-archive-confirm")
+                                action("settings-archive-confirm", Tone::Primary, Size::Large)
                                     .self_start()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(8.))
-                                    .bg(theme::accent())
-                                    .text_color(theme::chip_text())
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child("Archive")
                                     .on_click(cx.listener(move |panel, _event, _window, cx| {
                                         panel.step = ArchiveStep::Idle;
@@ -968,15 +961,8 @@ fn hashes(names: &[String]) -> String {
 }
 
 fn settings_button(selector: &'static str, label: &'static str) -> Button {
-    button(selector)
+    action(selector, Tone::Outline, Size::Large)
         .self_start()
-        .px(px(12.))
-        .py(px(6.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::border())
-        .text_size(px(12.5))
-        .hover(|style| style.bg(theme::sunken()))
         .child(label)
 }
 

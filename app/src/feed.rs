@@ -1144,20 +1144,19 @@ fn pulse_element(pulse: Pulse, on_pulse: OnPulse) -> impl IntoElement {
     } else {
         theme::status_idle()
     };
-    let element = crate::control::button("feed-automations")
-        .accessibility_label("Automations of this channel")
-        .gap(px(6.))
-        .px(px(10.))
-        .h(px(26.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::border())
-        .text_size(px(12.))
-        .text_color(theme::text_secondary())
-        .hover(|style| style.bg(theme::sunken()))
-        .on_click(move |_event, window, cx| on_pulse(window, cx))
-        .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
-        .child(SharedString::from(pulse_text(&pulse)));
+    let element = crate::control::action(
+        "feed-automations",
+        crate::control::Tone::Outline,
+        crate::control::Size::Medium,
+    )
+    .accessibility_label("Automations of this channel")
+    .gap(px(6.))
+    .h(px(26.))
+    .rounded(px(8.))
+    .text_color(theme::text_secondary())
+    .on_click(move |_event, window, cx| on_pulse(window, cx))
+    .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
+    .child(SharedString::from(pulse_text(&pulse)));
     let element = if pulse.failed > 0 {
         element.child(
             div()

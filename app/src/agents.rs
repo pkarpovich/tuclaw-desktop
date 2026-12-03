@@ -8,7 +8,7 @@ use tuclaw_core::model::{Agent, AgentId, AgentStatus};
 
 use crate::agent_settings::Archiving;
 use crate::card::{self, CardActions, with_card};
-use crate::control::{AvatarSize, Face, avatar, button};
+use crate::control::{AvatarSize, Face, Size, Tone, action, avatar, button};
 use crate::icon::{Glyph, icon};
 use crate::people::People;
 use crate::state::AppState;
@@ -280,17 +280,14 @@ fn archived_element(card: AgentCard, on_unarchive: OnUnarchive) -> impl IntoElem
         )
         .child(div().flex_1())
         .child(
-            button(format!("agents-unarchive-{raw}"))
-                .accessibility_label(format!("Unarchive {name}"))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme::border())
-                .text_size(px(12.5))
-                .hover(|style| style.bg(theme::sunken()))
-                .on_click(move |_event, window, cx| on_unarchive(agent, window, cx))
-                .child("Unarchive"),
+            action(
+                format!("agents-unarchive-{raw}"),
+                Tone::Outline,
+                Size::Medium,
+            )
+            .accessibility_label(format!("Unarchive {name}"))
+            .on_click(move |_event, window, cx| on_unarchive(agent, window, cx))
+            .child("Unarchive"),
         )
 }
 
