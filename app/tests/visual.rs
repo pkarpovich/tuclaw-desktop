@@ -100,6 +100,31 @@ impl Stage {
         window.into()
     }
 
+    fn click(&mut self, window: AnyWindowHandle, x: f32, y: f32) -> Result<(), String> {
+        let position = gpui::point(px(x), px(y));
+        let down = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        };
+        self.cx
+            .update_window(window, |_, window, cx| {
+                window.dispatch_event(gpui::InputEvent::to_platform_input(down), cx);
+                window.dispatch_event(gpui::InputEvent::to_platform_input(up), cx);
+            })
+            .map_err(|error| error.to_string())?;
+        self.settle();
+        Ok(())
+    }
+
     fn wait(&mut self, duration: Duration) {
         self.cx.advance_clock(duration);
         self.settle();
@@ -335,6 +360,38 @@ fn dragging_files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-dragging", stage.shot(window))])
 }
 
+fn channel_settings() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let general = stage.channel("General");
+    stage.update(|state, cx| state.open_channel_settings(general, cx));
+    let panel = stage.shot(window);
+    stage.click(window, 1204., 337.)?;
+    stage.click(window, 1081., 437.)?;
+    let adding = stage.shot(window);
+    stage.click(window, 1211., 478.)?;
+    let mut wired = false;
+    stage.cx.update(|cx| {
+        for surface in stage.state.read(cx).surfaces() {
+            if surface.id == SurfaceId(1) {
+                for wiring in &surface.agents {
+                    if wiring.agent_id == AgentId(2) {
+                        wired = true;
+                    }
+                }
+            }
+        }
+    });
+    if !wired {
+        return Err("Add did not wire Home to General".to_string());
+    }
+    Ok(vec![
+        ("general-channel-settings", panel),
+        ("general-adding-agent", adding),
+    ])
+}
+
 fn many_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("Smart Home");
@@ -473,7 +530,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 12] = [
+const SCENES: [(&str, Scene); 13] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -486,6 +543,7 @@ const SCENES: [(&str, Scene); 12] = [
     ("files", files),
     ("dragging files", dragging_files),
     ("many unread", many_unread),
+    ("channel settings", channel_settings),
 ];
 
 fn baselines() -> PathBuf {

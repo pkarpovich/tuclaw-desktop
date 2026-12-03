@@ -1,4 +1,4 @@
-use tuclaw_core::model::AgentId;
+use tuclaw_core::model::{AgentId, ChannelId};
 use tuclaw_core::v3::{self, Role, SurfaceId, WiringChange};
 
 use crate::link;
@@ -14,6 +14,7 @@ pub struct Settings {
 pub enum Target {
     Agent(AgentId),
     Me,
+    Channel(ChannelId),
 }
 
 impl Settings {
@@ -21,6 +22,7 @@ impl Settings {
         match self.target {
             Target::Agent(agent) => Some(agent),
             Target::Me => None,
+            Target::Channel(_) => None,
         }
     }
 }

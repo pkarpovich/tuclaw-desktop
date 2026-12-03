@@ -607,34 +607,6 @@ impl SettingsPanel {
                     }),
             )
     }
-
-    fn toast(&self, toast: &Toast, cx: &mut Context<Self>) -> Div {
-        div()
-            .absolute()
-            .left(px(12.))
-            .right(px(12.))
-            .bottom(px(44.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(12.))
-            .py(px(9.))
-            .rounded(px(9.))
-            .bg(theme::text_primary())
-            .text_color(theme::card())
-            .text_size(px(12.5))
-            .child(div().flex_1().child(SharedString::from(toast.text.clone())))
-            .child(
-                button("settings-undo")
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::status_busy())
-                    .on_click(cx.listener(|panel, _event, _window, cx| {
-                        panel.state.update(cx, |state, cx| state.undo(cx));
-                    }))
-                    .child("Undo"),
-            )
-    }
 }
 
 impl Render for SettingsPanel {
@@ -723,7 +695,7 @@ impl Render for SettingsPanel {
                     .child("Name, bot and home topic are set in Telegram"),
             );
         if let Some(toast) = toast {
-            panel = panel.child(self.toast(&toast, cx));
+            panel = panel.child(toast_bar(&toast, self.state.clone()));
         }
         panel.into_any_element()
     }
@@ -913,7 +885,7 @@ impl SettingsPanel {
     }
 }
 
-fn face_of(people: &People, agent: AgentId) -> Face {
+pub fn face_of(people: &People, agent: AgentId) -> Face {
     let mut found = None;
     for candidate in people.agents {
         if candidate.id == agent {
@@ -960,13 +932,13 @@ fn hashes(names: &[String]) -> String {
     tagged.join(", ")
 }
 
-fn settings_button(selector: &'static str, label: &'static str) -> Button {
+pub fn settings_button(selector: &'static str, label: &'static str) -> Button {
     action(selector, Tone::Outline, Size::Large)
         .self_start()
         .child(label)
 }
 
-fn cell_label(text: &'static str) -> Div {
+pub fn cell_label(text: &'static str) -> Div {
     div()
         .text_size(px(10.5))
         .text_color(theme::text_muted())
@@ -1060,7 +1032,35 @@ fn lead_row(row: TopicRow) -> Div {
         .child(icon(Glyph::Lock, px(12.), theme::text_muted()))
 }
 
-fn menu_frame() -> Div {
+pub fn toast_bar(toast: &Toast, state: Entity<AppState>) -> Div {
+    div()
+        .absolute()
+        .left(px(12.))
+        .right(px(12.))
+        .bottom(px(44.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(9.))
+        .bg(theme::text_primary())
+        .text_color(theme::card())
+        .text_size(px(12.5))
+        .child(div().flex_1().child(SharedString::from(toast.text.clone())))
+        .child(
+            button("settings-undo")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::status_busy())
+                .on_click(move |_event, _window, cx| {
+                    state.update(cx, |state, cx| state.undo(cx));
+                })
+                .child("Undo"),
+        )
+}
+
+pub fn menu_frame() -> Div {
     div()
         .flex()
         .flex_col()

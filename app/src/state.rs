@@ -1938,6 +1938,32 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn open_channel_settings(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        let back = match self.settings.take() {
+            Some(Settings { target: _, back }) => back,
+            None => self.inspector.take(),
+        };
+        self.settings = Some(Settings {
+            target: Target::Channel(channel),
+            back,
+        });
+        self.saving = Saving::Idle;
+        self.field_error = None;
+        self.toast = None;
+        self.channels_error = None;
+        cx.notify();
+    }
+
+    pub fn add_to_channel(
+        &mut self,
+        agent: AgentId,
+        surface: v3::SurfaceId,
+        change: v3::WiringChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.wire(agent, surface, change, None, cx);
+    }
+
     pub fn save_my_name(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name == self.me.name {
@@ -2616,6 +2642,11 @@ impl AppState {
             self.fires.clear();
             if let Some(settings) = &mut self.settings {
                 settings.back = None;
+                match settings.target {
+                    Target::Channel(_) => settings.target = Target::Channel(channel),
+                    Target::Agent(_) => {}
+                    Target::Me => {}
+                }
             }
             self.messages.clear();
             self.history = History::Unknown;

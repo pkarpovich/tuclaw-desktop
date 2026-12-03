@@ -9,6 +9,7 @@ use crate::agent_settings::Target;
 use crate::agents::AgentsView;
 use crate::automations_panel;
 use crate::automations_view::AutomationsView;
+use crate::channel_panel::ChannelPanel;
 use crate::channels_view::ChannelsView;
 use crate::control::{self, button};
 use crate::feed::Feed;
@@ -23,6 +24,7 @@ use crate::settings_panel::{self, SettingsPanel};
 enum SlotPanel {
     Agent(Entity<SettingsPanel>),
     Me(Entity<ProfilePanel>),
+    Channel(Entity<ChannelPanel>),
 }
 use crate::sidebar::Sidebar;
 use crate::state::{AppState, Link, Segment, SidebarVisibility, StateEvent, View};
@@ -128,6 +130,7 @@ impl Shell {
         let current = match &self.settings {
             Some(SlotPanel::Agent(panel)) => Some(Target::Agent(panel.read(cx).agent())),
             Some(SlotPanel::Me(_)) => Some(Target::Me),
+            Some(SlotPanel::Channel(panel)) => Some(Target::Channel(panel.read(cx).channel())),
             None => None,
         };
         if wanted == current {
@@ -141,6 +144,9 @@ impl Shell {
             Some(Target::Me) => Some(SlotPanel::Me(
                 cx.new(|cx| ProfilePanel::new(state, window, cx)),
             )),
+            Some(Target::Channel(channel)) => Some(SlotPanel::Channel(
+                cx.new(|cx| ChannelPanel::new(state, channel, window, cx)),
+            )),
             None => None,
         };
     }
@@ -149,6 +155,7 @@ impl Shell {
         let panel = match self.settings.clone()? {
             SlotPanel::Agent(panel) => panel.into_any_element(),
             SlotPanel::Me(panel) => panel.into_any_element(),
+            SlotPanel::Channel(panel) => panel.into_any_element(),
         };
         Some(
             card()

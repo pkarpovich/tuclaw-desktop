@@ -12,11 +12,12 @@ use tuclaw_core::grouping::day_title;
 use tuclaw_core::model::{Agent, AgentId, Channel, ChannelKind, Message, MessageId, Weight};
 use tuclaw_core::v3;
 
+use crate::agent_settings::{Settings, Target};
 use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trigger_tag};
 use crate::card;
 use crate::chain::{self, Fold as ChainFold};
 use crate::composer::Composer;
-use crate::control::{AvatarSize, Face, avatar};
+use crate::control::{AvatarSize, Face, avatar, button};
 use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
@@ -678,6 +679,31 @@ impl Render for Feed {
                 }
             });
         });
+        let shown = match (
+            self.state.read(cx).settings(),
+            self.state.read(cx).selected(),
+        ) {
+            (
+                Some(Settings {
+                    target: Target::Channel(open),
+                    back: _,
+                }),
+                Some(selected),
+            ) if open == selected => Shown::Open,
+            (Some(_), _) => Shown::Closed,
+            (None, _) => Shown::Closed,
+        };
+        let toggler = self.state.clone();
+        let on_settings: OnPulse = Rc::new(move |_window, cx| {
+            toggler.update(cx, |state, cx| match shown {
+                Shown::Open => state.close_inspector(cx),
+                Shown::Closed => {
+                    if let Some(channel) = state.selected() {
+                        state.open_channel_settings(channel, cx);
+                    }
+                }
+            });
+        });
         div()
             .flex()
             .flex_col()
@@ -698,7 +724,7 @@ impl Render for Feed {
                 feed.composer
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
             }))
-            .child(header_element(header, pulse, on_pulse))
+            .child(header_element(header, pulse, on_pulse, shown, on_settings))
             .child(
                 div()
                     .relative()
@@ -1178,7 +1204,19 @@ fn pulse_element(pulse: Pulse, on_pulse: OnPulse) -> impl IntoElement {
     }
 }
 
-fn header_element(header: Header, pulse: Option<Pulse>, on_pulse: OnPulse) -> impl IntoElement {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Open,
+    Closed,
+}
+
+fn header_element(
+    header: Header,
+    pulse: Option<Pulse>,
+    on_pulse: OnPulse,
+    shown: Shown,
+    on_settings: OnPulse,
+) -> impl IntoElement {
     let lead = match header {
         Header::Channel { name, agents } => div()
             .flex()
@@ -1229,20 +1267,27 @@ fn header_element(header: Header, pulse: Option<Pulse>, on_pulse: OnPulse) -> im
         .child(lead)
         .child(div().flex_1())
         .children(pulse.map(|pulse| pulse_element(pulse, on_pulse)))
-        .child(chip().child(icon(Glyph::More, px(15.), theme::text_secondary())))
+        .child(settings_chip(shown, on_settings))
 }
 
-fn chip() -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
+fn settings_chip(shown: Shown, on_settings: OnPulse) -> impl IntoElement {
+    let chip = button("feed-channel-settings")
+        .accessibility_label("Channel settings")
         .w(px(30.))
         .h(px(26.))
         .rounded(px(8.))
         .border_1()
-        .border_color(theme::border())
+        .on_click(move |_event, window, cx| on_settings(window, cx));
+    match shown {
+        Shown::Open => chip
+            .border_color(theme::accent())
+            .bg(theme::accent_wash())
+            .child(icon(Glyph::More, px(15.), theme::accent())),
+        Shown::Closed => chip
+            .border_color(theme::border())
+            .hover(|style| style.bg(theme::sunken()))
+            .child(icon(Glyph::More, px(15.), theme::text_secondary())),
+    }
 }
 
 fn day_separator(title: SharedString) -> impl IntoElement {
