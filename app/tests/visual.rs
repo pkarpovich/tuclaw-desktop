@@ -5,14 +5,17 @@ use std::time::Duration;
 use gpui::{AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Size, px};
 use image::{Rgba, RgbaImage};
 use time::macros::datetime;
-use tuclaw_core::model::ChannelId;
-use tuclaw_core::v3::{AgentId, Client, MockTransport, Pace, Scenario, SurfaceId};
+use tuclaw_core::model::{ChannelId, MessageId};
+use tuclaw_core::v3::{AgentId, Chain, Client, MockTransport, Pace, Scenario, SurfaceId};
 use tuclaw_desktop::audio::RodioSpeaker;
+use tuclaw_desktop::chain::ChainKey;
+use tuclaw_desktop::files::Picked;
 use tuclaw_desktop::icon::Icons;
 use tuclaw_desktop::link::Source;
 use tuclaw_desktop::local;
+use tuclaw_desktop::runlog::Disclosure;
 use tuclaw_desktop::shell::Shell;
-use tuclaw_desktop::state::AppState;
+use tuclaw_desktop::state::{AppState, Draft};
 
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 820.;
@@ -95,6 +98,31 @@ impl Stage {
             .expect("the window opens");
         self.settle();
         window.into()
+    }
+
+    fn click(&mut self, window: AnyWindowHandle, x: f32, y: f32) -> Result<(), String> {
+        let position = gpui::point(px(x), px(y));
+        let down = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        };
+        self.cx
+            .update_window(window, |_, window, cx| {
+                window.dispatch_event(gpui::InputEvent::to_platform_input(down), cx);
+                window.dispatch_event(gpui::InputEvent::to_platform_input(up), cx);
+            })
+            .map_err(|error| error.to_string())?;
+        self.settle();
+        Ok(())
     }
 
     fn wait(&mut self, duration: Duration) {
@@ -206,6 +234,197 @@ fn quoted_reply() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-quote", stage.shot(window))])
 }
 
+fn open_chain() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let mut anchor = None;
+    stage.cx.update(|cx| {
+        anchor = stage
+            .state
+            .read(cx)
+            .messages()
+            .last()
+            .map(|message| message.id);
+    });
+    let Some(MessageId(anchor)) = anchor else {
+        return Err("General has no messages".into());
+    };
+    let step = |id: i64,
+                parent: Option<i64>,
+                agent: i64,
+                surface: i64,
+                state: &str,
+                outcome: Option<&str>,
+                asked: &str,
+                ended: Option<&str>| {
+        serde_json::json!({
+            "id": id, "parent_id": parent, "kind": if parent.is_some() { "agent" } else { "user" },
+            "agent_id": agent, "customer_agent_id": parent.map(|_| 1), "surface_id": surface,
+            "question_message_id": null, "state": state, "outcome": outcome,
+            "created_at": asked, "finished_at": ended
+        })
+    };
+    let chain: Chain = serde_json::from_value(serde_json::json!({
+        "id": 900, "surface_id": 1, "message_id": anchor, "kind": "user", "state": "open",
+        "seq": 1, "created_at": "2026-10-03T15:57:00Z", "finished_at": null,
+        "steps": [
+            step(900, None, 1, 1, "waiting", None, "2026-10-03T15:57:00Z", None),
+            step(901, Some(900), 2, 3, "done", Some("answered"), "2026-10-03T15:57:10Z", Some("2026-10-03T15:57:50Z")),
+            step(902, Some(900), 3, 3, "done", Some("silent"), "2026-10-03T15:57:20Z", Some("2026-10-03T15:57:32Z")),
+            step(903, Some(900), 4, 3, "open", None, "2026-10-03T15:59:10Z", None),
+        ]
+    }))
+    .map_err(|error| error.to_string())?;
+    stage.mock.update_chain(chain);
+    stage.settle();
+    stage.update(|state, cx| state.toggle(Disclosure::Chain(ChainKey(900)), cx));
+    let mut drawn = false;
+    stage.cx.update(|cx| {
+        drawn = stage
+            .state
+            .read(cx)
+            .chain_under(MessageId(anchor))
+            .is_some();
+    });
+    if !drawn {
+        return Err("the chain is not under its message".into());
+    }
+    Ok(vec![("general-chain", stage.shot(window))])
+}
+
+fn files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let shot = Picked {
+        name: "Screenshot 2026-12-01.png".to_string(),
+        bytes: include_bytes!("../../core/testdata/v3/media/avatar_agent.png").to_vec(),
+    };
+    let invoice = Picked {
+        name: "invoice.pdf".to_string(),
+        bytes: b"%PDF-1.7 invoice".repeat(5_800),
+    };
+    let mut sent = Ok(());
+    stage.update(|state, cx| {
+        sent = state.send_draft(
+            Draft {
+                body: "what is on the screenshot and in the invoice?".to_string(),
+                addressed: None,
+                files: vec![shot, invoice],
+            },
+            cx,
+        );
+    });
+    sent.map_err(|error| error.to_string())?;
+    stage.mock.pump_control();
+    let mut arrived = false;
+    while !arrived && stage.mock.step() {
+        stage.settle();
+        stage.cx.update(|cx| {
+            for message in stage.state.read(cx).messages() {
+                if message.attachments.len() == 2 {
+                    arrived = true;
+                }
+            }
+        });
+    }
+    if !arrived {
+        return Err("the post with files did not arrive".into());
+    }
+    stage.wait(Duration::from_millis(200));
+    Ok(vec![("general-files", stage.shot(window))])
+}
+
+fn dragging_files() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let entered = gpui::FileDropEvent::Entered {
+        position: gpui::point(gpui::px(700.), gpui::px(400.)),
+        paths: gpui::ExternalPaths(
+            vec![
+                std::path::PathBuf::from("/Users/me/Desktop/Screenshot 2026-12-01.png"),
+                std::path::PathBuf::from("/Users/me/Downloads/report.csv"),
+            ]
+            .into(),
+        ),
+    };
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.dispatch_event(gpui::InputEvent::to_platform_input(entered), cx);
+        })
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    Ok(vec![("general-dragging", stage.shot(window))])
+}
+
+fn channel_settings() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    let general = stage.channel("General");
+    stage.update(|state, cx| state.open_channel_settings(general, cx));
+    let panel = stage.shot(window);
+    stage.click(window, 1204., 337.)?;
+    stage.click(window, 1081., 437.)?;
+    let adding = stage.shot(window);
+    stage.click(window, 1211., 478.)?;
+    let mut wired = false;
+    stage.cx.update(|cx| {
+        for surface in stage.state.read(cx).surfaces() {
+            if surface.id == SurfaceId(1) {
+                for wiring in &surface.agents {
+                    if wiring.agent_id == AgentId(2) {
+                        wired = true;
+                    }
+                }
+            }
+        }
+    });
+    if !wired {
+        return Err("Add did not wire Home to General".to_string());
+    }
+    Ok(vec![
+        ("general-channel-settings", panel),
+        ("general-adding-agent", adding),
+    ])
+}
+
+fn many_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("Smart Home");
+    let window = stage.open();
+    stage.update(|state, cx| state.set_window_active(false, cx));
+    for step in 1..=12 {
+        stage.mock.agent_posts(
+            SurfaceId(1),
+            AgentId(1),
+            &format!(
+                "Step {step} of the migration is done: the service restarted, its health check passed and the logs are clean."
+            ),
+        );
+    }
+    stage.deliver();
+    let (before, _replies, _marked) = stage.counts("General");
+    if before != 12 {
+        return Err(format!(
+            "General before opening: {before} unread, expected 12"
+        ));
+    }
+    stage.update(|state, cx| state.set_window_active(true, cx));
+    stage.select("General");
+    stage.wait(Duration::from_secs(3));
+    let (after, _replies, _marked) = stage.counts("General");
+    if after == 0 || after >= 12 {
+        return Err(format!(
+            "General three seconds after opening: {after} unread, expected the top ones read and the rest still unread"
+        ));
+    }
+    Ok(vec![("general-many-unread", stage.shot(window))])
+}
+
 fn marked_unread() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     let mut stage = Stage::new();
     stage.select("General");
@@ -311,7 +530,7 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 8] = [
+const SCENES: [(&str, Scene); 13] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -320,6 +539,11 @@ const SCENES: [(&str, Scene); 8] = [
     ("sidebar activity", sidebar_activity),
     ("suggested replies", suggested_replies),
     ("reply and mention", reply_and_mention),
+    ("open chain", open_chain),
+    ("files", files),
+    ("dragging files", dragging_files),
+    ("many unread", many_unread),
+    ("channel settings", channel_settings),
 ];
 
 fn baselines() -> PathBuf {

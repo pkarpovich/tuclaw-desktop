@@ -239,7 +239,14 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let agents = state.agents().len();
+        let mut agents = 0;
+        for agent in state.agents() {
+            match agent.status {
+                AgentStatus::Idle => agents += 1,
+                AgentStatus::Busy(_) => agents += 1,
+                AgentStatus::Archived => {}
+            }
+        }
         let on_agents = match state.view() {
             View::Agents => Highlight::On,
             View::Automations => Highlight::Off,
@@ -372,6 +379,7 @@ fn lead_of(people: &People, agent: AgentId) -> Lead {
     let status = match status {
         AgentStatus::Idle => Status::Idle,
         AgentStatus::Busy(_) => Status::Busy,
+        AgentStatus::Archived => Status::Idle,
     };
     Lead::Chip {
         face: Face {

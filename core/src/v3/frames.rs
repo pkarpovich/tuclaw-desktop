@@ -11,8 +11,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::dto::{
-    AgentId, ContextUsage, FireMark, Group, InputId, Message, MessageId, Outcome, RunId, Seq,
-    StepRow, Surface, SurfaceId, TaskId, ToolUseId, Usage, null_as_empty,
+    AgentId, Chain, ContextUsage, FireMark, Group, InputId, Message, MessageId, Outcome, RunId,
+    Seq, StepRow, Surface, SurfaceId, TaskId, ToolUseId, Usage, null_as_empty,
 };
 
 /// The envelope version this build speaks.
@@ -224,6 +224,15 @@ pub struct StatusUpdate {
     pub detail: String,
 }
 
+/// The payload of `input.claimed`: a posted message taken into a run that is already going.
+///
+/// No `run.started` follows for this input, and the run's `run.started.input_ids` does not list it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputClaimed {
+    /// The input the run took.
+    pub input_id: InputId,
+}
+
 /// The empty payload of `run.reset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunReset {}
@@ -324,6 +333,20 @@ struct SurfacePayload {
     surface: Surface,
 }
 
+/// `chain.updated`: a chain as it is now, whole; the last one of a chain is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainUpdated {
+    /// The event's position in the log.
+    pub seq: Seq,
+    /// The chain as the server built it when it sent the frame.
+    pub chain: Chain,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChainPayload {
+    chain: Chain,
+}
+
 /// `groups.changed`: the sidebar groups as they are now, all of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupsChanged {
@@ -404,10 +427,14 @@ pub enum Frame {
     SurfaceUpdated(SurfaceUpdated),
     /// `groups.changed`.
     GroupsChanged(GroupsChanged),
+    /// `chain.updated`.
+    ChainUpdated(ChainUpdated),
     /// `text.delta`.
     TextDelta(TextDelta),
     /// `input.accepted`.
     InputAccepted(InputAccepted),
+    /// `input.claimed`.
+    InputClaimed(RunEvent<InputClaimed>),
     /// A type this build does not know.
     Unknown(UnknownFrame),
 }
@@ -441,8 +468,10 @@ impl Frame {
             Frame::SurfaceRead(read) => Some(read.seq),
             Frame::SurfaceUpdated(updated) => Some(updated.seq),
             Frame::GroupsChanged(changed) => Some(changed.seq),
+            Frame::ChainUpdated(updated) => Some(updated.seq),
             Frame::TextDelta(_) => None,
             Frame::InputAccepted(_) => None,
+            Frame::InputClaimed(event) => Some(event.seq),
             Frame::Unknown(unknown) => unknown.seq,
         }
     }
@@ -475,8 +504,10 @@ impl Frame {
             Frame::SurfaceRead(_) => None,
             Frame::SurfaceUpdated(_) => None,
             Frame::GroupsChanged(_) => None,
+            Frame::ChainUpdated(_) => None,
             Frame::TextDelta(delta) => Some(&delta.run_id),
             Frame::InputAccepted(_) => None,
+            Frame::InputClaimed(event) => Some(&event.run_id),
             Frame::Unknown(_) => None,
         }
     }
@@ -641,6 +672,13 @@ pub fn decode(line: &str) -> Result<Frame, DecodeError> {
                 surface,
             })
         }
+        "chain.updated" => {
+            let ChainPayload { chain } = envelope.payload()?;
+            Frame::ChainUpdated(ChainUpdated {
+                seq: envelope.seq()?,
+                chain,
+            })
+        }
         "groups.changed" => {
             let GroupsPayload { groups } = envelope.payload()?;
             Frame::GroupsChanged(GroupsChanged {
@@ -700,6 +738,7 @@ pub fn decode(line: &str) -> Result<Frame, DecodeError> {
             })
         }
         "input.accepted" => Frame::InputAccepted(envelope.payload()?),
+        "input.claimed" => Frame::InputClaimed(envelope.run_event()?),
         other => Frame::Unknown(UnknownFrame {
             type_name: other.to_string(),
             seq: envelope.seq,
@@ -750,6 +789,31 @@ mod tests {
     use crate::v3::GroupId;
     use crate::v3::dto::{ClientMessageId, MessageKind, RowKind, RunStatus};
     use crate::v3::golden::fixture;
+
+    #[test]
+    fn chain_updated_carries_the_whole_chain() {
+        let Frame::ChainUpdated(updated) = crate::v3::golden::frame("chain_updated") else {
+            panic!("chain.updated decodes");
+        };
+        assert_eq!(updated.seq, Seq(48211));
+        assert_eq!(updated.chain.seq, Seq(48211));
+        assert_eq!(updated.chain.id, crate::v3::ChainId(429));
+        assert_eq!(updated.chain.steps.len(), 3);
+        let frame = Frame::ChainUpdated(updated);
+        assert_eq!(frame.seq(), Some(Seq(48211)));
+        assert_eq!(frame.run_id(), None);
+    }
+
+    #[test]
+    fn a_message_created_carries_its_files() {
+        let Frame::MessageCreated(created) = crate::v3::golden::frame("message_created_files")
+        else {
+            panic!("message.created decodes");
+        };
+        assert_eq!(created.message.text, "что на картинке и что в файле?");
+        assert_eq!(created.message.attachments.len(), 2);
+        assert_eq!(created.message.attachments[0].width, Some(2880));
+    }
 
     #[test]
     fn surface_updated_and_groups_changed_carry_whole_rows() {
@@ -921,6 +985,22 @@ mod tests {
                 input_ids: vec![InputId(42)],
                 origin: "user".into(),
                 turn_kind: "user".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn input_claimed_names_the_input_and_the_run() {
+        let Frame::InputClaimed(event) = frame("input_claimed") else {
+            panic!("expected input.claimed");
+        };
+        assert_eq!(event.seq, Seq(1211));
+        assert_eq!(event.run_id, run_id());
+        assert_eq!(event.surface_id, Some(SurfaceId(1)));
+        assert_eq!(
+            event.body,
+            InputClaimed {
+                input_id: InputId(43)
             }
         );
     }

@@ -16,7 +16,7 @@ markdown = "=1.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tuclaw-core = { path = "../core" }
 opus-pure = "0.2.2"
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "mp4"] }
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "mp4", "wav"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
@@ -27,7 +27,7 @@ block2 = "0.6.2"
 objc2-avf-audio = { version = "0.3.2", features = ["AVAudioRecorder", "AVAudioSettings"] }
 objc2-image-io = { version = "0.3.2", features = ["CGImageSource", "CGImageDestination", "CGImageProperties"] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFData", "CFDictionary", "CFNumber", "CFString"] }
-objc2-core-graphics = { version = "0.3.2", features = ["CGImage"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGImage", "CGEventSource", "CGEventTypes"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

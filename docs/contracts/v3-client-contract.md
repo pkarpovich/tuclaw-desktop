@@ -443,3 +443,165 @@ Agreed 2026-10-08 after the desktop shipped without a way to reply to a message.
 
 - **`POST /api/v3/surfaces/{id}/messages`** takes an optional `reply_to_message_id`. The message it names must be on the same surface; an unknown message, one on another surface, or an id that is not positive is `400`, with nothing stored. The stored message carries it as its `reply_to_message_id`, and the agent's prompt names it (`[reply to msg:N]`).
 - **`POST /api/v3/surfaces/{id}/voice`** takes the same reply-to as a query parameter, `?reply_to_message_id=N`, beside `addressed_agent_id`. A malformed one is `400` before the upload is read, and one naming a message of another surface is `400` after transcription, with nothing stored.
+
+## v3.16 additions: a message joins the running turn
+
+Agreed 2026-11-19. A user message sent in a channel while the agent is working on a turn a user message of the same channel opened may be read by the agent in that same turn, after its current tool call. One answer then covers both messages.
+
+- **New frame `input.claimed`** (persisted, `seq`, `surface_id` and `run_id` in the envelope): `payload {input_id}`. It means the message that posted `input_id` was taken into the run named by `run_id`. There will be no `run.started` for that input, and the run's `run.started.input_ids` does not list it. Fixture `testdata/v3/frames/input_claimed.json`. `hello.capabilities.events` lists `input.claimed`.
+- A client ends the "queued" state of the message that posted the input when it sees the frame, and shows the run's steps and answer for it.
+- The run still has one answer. It replies to the first question of the run (`reply_to_message_id` of the opening message), as before.
+- A message that arrives too late to be absorbed (the agent is already writing its final text) starts the next turn as before, with its own `run.started`. A message of another channel, or sent while a scheduled, a2a or other non-user run is live, waits for the end of the run as before.
+
+## v3.17 additions: WAV voice messages
+
+Added 2026-11-27 for a client that records uncompressed audio and has no encoder (a microphone device that sends 16 kHz, 16-bit, mono PCM).
+
+- `POST /surfaces/{id}/voice` also takes `Content-Type: audio/wav`: a RIFF/WAVE file with PCM samples. Everything else about the route is as in v3.5.
+- The recording is stored as it was sent. The message's `voice` attachment has `mime: "audio/wav"`, and `GET /attachments/{id}` streams it with that content type, so a client that plays voice originals must play WAV.
+- The 20 MiB cap is unchanged. At 16 kHz, 16-bit, mono it is about 10 minutes of audio.
+- Additive: a client that sends `audio/mp4` or `audio/ogg` sees no change. No new fixture.
+
+## v3.18 additions: open chains
+
+Agreed 2026-12-01 with the desktop. A chain is a piece of work that one message started and that more than one agent takes part in: the user asks an agent, the agent asks other agents, they answer. A client shows one line under the message that started the chain while the chain is open, and the line opens into the list of steps.
+
+**The `chain` object.** The server always sends it whole.
+
+```json
+{
+  "id": 429,
+  "surface_id": 1,
+  "message_id": 15268,
+  "kind": "user",
+  "state": "open",
+  "seq": 48211,
+  "created_at": "2026-11-30T11:15:40Z",
+  "finished_at": null,
+  "steps": [
+    {"id": 429, "parent_id": null, "kind": "user", "agent_id": 1, "customer_agent_id": null,
+     "surface_id": 1, "question_message_id": 15268, "state": "waiting", "outcome": null,
+     "created_at": "2026-11-30T11:15:40Z", "finished_at": null},
+    {"id": 430, "parent_id": 429, "kind": "agent", "agent_id": 3, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15270, "state": "done", "outcome": "answered",
+     "created_at": "2026-11-30T11:15:47Z", "finished_at": "2026-11-30T11:15:57Z"},
+    {"id": 432, "parent_id": 429, "kind": "agent", "agent_id": 10, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15274, "state": "open", "outcome": null,
+     "created_at": "2026-11-30T11:16:02Z", "finished_at": null}
+  ]
+}
+```
+
+- `id` is the id of the chain and of its first step. It never changes.
+- `kind`: `user` (a user message started it) or `task` (a scheduled task did).
+- `surface_id` and `message_id` say where the line goes: the message that started the chain and its channel. For `user` it is the user's message. For `task` it is the first question the task's agent posted to another agent. `message_id` is `null` when that message is gone; a client then draws nothing.
+- `state`: `open` while any step is `open` or `waiting`, else `closed`. The first step may be `done` while the chain is `open`. A closed chain may open again (an agent made a promise after its answer): the same `id`, `state: "open"`, a larger `seq`.
+- `seq` is the `seq` of the newest `chain.updated` event of this chain. A client keeps, for one chain id, the object with the larger `seq`.
+- `steps` is a flat list in the order the steps began, the first step included. A client builds the tree from `parent_id`. A step is one agent's part of the work: the server joins the turns of one agent in its line into one step, so a client never sees the same agent twice in a row on one path.
+- A step: `id` (stable for the life of the chain), `parent_id` (`null` for the first step), `kind` (`user`, `task` or `agent`: what the step answers), `agent_id` (the agent that does the work), `customer_agent_id` (the agent it answers; `null` when it answers the user or a task), `surface_id` (the channel the step runs in, which may differ from the chain's), `question_message_id` (the message that asked for the step, or `null`), `state` (`open`: the agent has work to do; `waiting`: it waits for the steps under it; `done`, `failed`, `cancelled`), `outcome` (for `done` only: `answered` or `silent`, the agent had nothing to add; `null` otherwise), `created_at`, `finished_at` (`null` until the step ends).
+- A step exists from the moment its question is asked. An agent that will be asked later is not in the list.
+- A client computes every duration itself from `created_at`, `finished_at` and its own clock.
+- A client must accept an unknown `kind`, `state` or `outcome`.
+
+**Where a client gets it.**
+
+- `GET /surfaces/{id}/messages` without `before` carries `chains`: every open chain whose `surface_id` is this surface, whether or not its message is on the page. It is the whole set: a client replaces the chains it holds for the surface with it. A page with `before` has no `chains` field. In a page `seq` is the newest event of that chain at the time the page was built.
+- **New frame `chain.updated`** (persisted, `seq` and `surface_id` in the envelope, no `run_id`): `payload {chain}`. The server sends it when a step is added to a chain and when a step changes its state. The last frame of a chain has `state: "closed"`, and a client then removes the line. The object is built when the frame is sent, so a frame replayed after `since` carries the chain as it is now. `hello.capabilities.events` lists `chain.updated`.
+- A chain begins when its first step gets a second one. A message that one agent answers alone has no chain and sends no frame.
+
+Fixtures: `testdata/v3/frames/chain_updated.json`, `testdata/v3/messages_page_chains.json`; `messages_page.json` and `messages_page_voice.json` gain `"chains": []`.
+
+Additive: a client that ignores the field and the frame sees no change.
+
+## v3.19 additions: images and files on a message
+
+Agreed 2026-12-01 with the desktop. A client sends a message with images and files; the agent that answers can read them.
+
+**Sending.** `POST /surfaces/{id}/messages` also takes `Content-Type: multipart/form-data`:
+
+- one part named `message`: the JSON body of the plain post (`text`, `client_message_id`, `addressed_agent_id`, `reply_to_message_id`);
+- 1 to 10 parts named `file`: the bytes, with an optional `filename` and an optional `Content-Type`.
+
+`text` may be empty when the request has a file. The answer is the `202` of the plain post, and the post is idempotent in the same way: a retry with the same `client_message_id` answers with the first ids and stores nothing again. The message, its attachments and its wake are stored together or not at all.
+
+Errors, each with a `message` a client can show: `400 invalid_request` for a request with no `message` part, a `message` part that is not the JSON object, an empty file, more than 10 files, or no text and no file; `413 too_large` for a file over 20 MiB.
+
+**Reading.** An entry of a message's `attachments` is now
+
+```json
+{"id": 2114, "kind": "image", "mime": "image/png", "size_bytes": 482113, "duration_ms": null,
+ "name": "Screenshot 2026-12-01.png", "width": 2880, "height": 1800}
+```
+
+- `kind`: `voice`, `image` or `file`. The server decides it from the bytes: PNG, JPEG, GIF and WebP are `image`, everything else is `file`. A client must accept an unknown kind.
+- `mime`: for an image, what the bytes are. For a file, the part's `Content-Type` when it was sent, else what the server found, else `application/octet-stream`.
+- `name`: the part's file name, or `null` (a voice message has none, and a client may send a file without one).
+- `width`, `height`: an image's size in pixels, or `null` when the server could not read it (WebP, a damaged image) and for the other kinds.
+- The three new fields are present on every attachment, `null` where they do not apply.
+- `attachments` with `image` and `file` may stand on a message of any author. In this version only user messages carry them.
+- `message.text` holds what the user typed and nothing about the attachments.
+
+`GET /attachments/{id}` serves an image or a file as it serves a voice original, `Range` included, and adds `Content-Disposition: inline; filename="..."` when the attachment has a name.
+
+Fixtures: `testdata/v3/post_message_files.txt` (a multipart request), `testdata/v3/messages_page_files.json`, `testdata/v3/frames/message_created_files.json`; the fixtures that show a voice attachment gain `"name": null, "width": null, "height": null`.
+
+Additive for a client that sends no files. A client that reads `attachments` sees three more keys.
+
+## v3.20 additions: what moves the read cursor, and late pushes
+
+Agreed 2026-12-03 with the desktop; Pavel agreed to the whole of it. The desktop marked messages read that nobody looked at (31% of the agents' messages since 2026-11-19 were read less than 3 s after they arrived), and the watch rang for messages the user was reading on the desktop (38% of the pushes of the 14 days before). The desktop changes how it reads; the server changes two things.
+
+**A post moves the cursor.** The user's own message moves the read cursor of its surface to itself, in the transaction that stores it, with one `surface.read` event, as `POST /surfaces/{id}/read` with that message would. The user wrote it looking at the channel, so the messages above it were seen.
+
+- It applies to `POST /surfaces/{id}/messages` (JSON and multipart) and `POST /messages/{id}/reply`.
+- It does not apply to `POST /surfaces/{id}/voice`: a voice message also comes from a device with no screen.
+- A message from Telegram moves nothing, as in v3.6.
+- The cursor still moves forward only. The marked-unread flag is cleared, as by any read.
+- This replaces "Posting does not move the cursor" in v3.6 for the posts above.
+
+**A push waits.** The server sends a push for a message 45 s after the message was stored, and sends none when the read cursor of the message's surface has reached the message by then. A message the user reads on the desktop within 45 s rings nothing on the watch. The cost: when the user is away, the watch rings 45 s later than before.
+
+- The wait is held in memory. A push whose wait a daemon restart interrupts is not sent.
+- Everything else about pushes is as in v3.11.
+
+No new field, frame or fixture. A client sees the cursor move through the `surface.read` frame it already handles.
+
+## v3.21 additions: archived agents
+
+Agreed 2026-12-03 with Pavel. An agent that is no longer needed is archived: it stays in the database with its history, its wiring and its tasks, but it receives nothing and other agents do not see it. Unarchiving brings it back as it was, except that its tasks stay paused.
+
+**Reading.** Every agent in `GET /agents` gains `archived_at`: the time it was archived, or `null`. The list still holds every agent, because a client names and pictures the authors of old messages from it. A client hides the archived ones from its agent page, its counts and its `@` suggestions, shows them apart and offers Unarchive there.
+
+A surface's `agents[]` in `GET /surfaces` keeps an archived agent's wiring, so Unarchive brings the agent back where it was. A client takes the flag from `GET /agents`.
+
+**Writing.** `PATCH /agents/{id}` takes `"archived": true|false` beside `description` and `model` (v3.3). It answers `200` with the agent in the `GET /agents` shape.
+
+- Archiving an agent that is the lead of a surface where other agents are wired = `409 conflict`, with a message that names the surface. Make another agent the lead first (`PUT /surfaces/{sid}/agents/{aid}` with `role: lead`), then archive.
+- Archiving an agent that is the only agent of a surface archives that surface too, in the same transaction (`archived_at` on the surface, v3.7). A client warns before it sends the request; it can tell the case from `GET /surfaces` (the agent is the surface's only entry in `agents[]`).
+- Archiving an agent that is working (it has a live run or a message it has not taken yet) = `409 conflict`: try again when it is idle.
+- Archiving pauses the agent's `active` tasks. Unarchiving leaves them paused.
+- Archiving an archived agent, or unarchiving an active one, changes nothing and answers `200`.
+- Unarchiving does not unarchive any surface.
+- The surfaces that change send `surface.updated` frames. There is no frame for the agent: a client refetches `GET /agents` after its write, as in v3.3.
+
+**What an archived agent receives.** Nothing.
+
+- A message that addresses it (`addressed_agent_id`, a mention) is stored. A client does not offer an archived agent in its `@` suggestions, but a message that names one anyway is stored, wakes no agent and gets a `notice` in the surface: `@<ident> is archived.` The post answers `202` with `input_id: null` and `agent_id: null`, as for a surface with no agent (v3.15).
+- A message with no address in a surface whose lead is archived cannot happen: the lead cannot be archived while other agents are wired, and a surface whose only agent is archived is archived with it. If one arrives in such an archived surface, it gets the same notice.
+- Another agent cannot ask it (`send_to_agent` answers the tool error `send_to_agent failed: @<ident> is archived`), and it is not in any agent's roster or channel list.
+- The nightly dream skips it.
+
+Fixture: `testdata/v3/agents.json` gains `"archived_at": null` on each agent and one archived agent.
+
+Additive for a client that ignores the field, except that a post addressed to an archived agent now gets the notice and no answer.
+
+## v3.22 additions: a reply addresses the agent it replies to
+
+Agreed 2026-12-03 with Pavel. A reply to an agent's message reaches that agent, as a reply to an agent's bot does in Telegram. Before, a reply only quoted the message, and with no `addressed_agent_id` the surface's lead answered.
+
+- A post (`POST /surfaces/{id}/messages`, `POST /surfaces/{id}/voice`) with a `reply_to_message_id` that names a message an agent wrote, and with no `addressed_agent_id`, is addressed to that agent: it routes like a mention of the author (v3.0), and the stored message carries the author as its `addressed_agent_id`.
+- An explicit `addressed_agent_id` still wins.
+- A reply to a user message or to a notice the daemon wrote addresses nobody, as before.
+- A reply to the lead's message, or to an agent not wired in the surface, goes to the lead, as a mention of such an agent does.
+
+No new field, frame or fixture. A client no longer needs to set `addressed_agent_id` for a reply.

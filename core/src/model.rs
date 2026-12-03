@@ -96,6 +96,8 @@ pub enum AgentStatus {
     Idle,
     /// The agent is working on the described task.
     Busy(String),
+    /// The agent is archived: it receives nothing until it is unarchived.
+    Archived,
 }
 
 /// An agent the workspace can talk to.
@@ -164,6 +166,8 @@ pub struct Message {
     pub sent_at: OffsetDateTime,
     /// The original recording, when the message was spoken.
     pub voice: Option<Voice>,
+    /// The images and files sent with it.
+    pub attachments: Vec<Attached>,
     /// The run that produced the message, when it came from one.
     pub run: Option<RunRef>,
     /// How much the message asks of the user when it is new.
@@ -323,6 +327,63 @@ pub struct Voice {
     pub mime: String,
     /// Its length, when the daemon knows it.
     pub duration: Option<Duration>,
+}
+
+/// Identifies an image or a file the daemon keeps.
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::model::FileId;
+///
+/// let FileId(raw) = FileId(2114);
+/// assert_eq!(raw, 2114);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId(pub i64);
+
+/// An image or a file sent with a message; a voice recording is [`Message::voice`].
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::model::{Attached, AttachedKind, FileId};
+///
+/// let shot = Attached {
+///     id: FileId(2114),
+///     kind: AttachedKind::Image { width: Some(2880), height: Some(1800) },
+///     name: Some("Screenshot.png".to_string()),
+///     mime: "image/png".to_string(),
+///     size: 482_113,
+/// };
+/// assert_eq!(shot.name.as_deref(), Some("Screenshot.png"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attached {
+    /// The attachment to fetch.
+    pub id: FileId,
+    /// Whether it is drawn as a picture or as a file.
+    pub kind: AttachedKind,
+    /// The file name it was sent with.
+    pub name: Option<String>,
+    /// Its media type.
+    pub mime: String,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
+/// How an attachment is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachedKind {
+    /// A picture, with its size in pixels when the daemon read it.
+    Image {
+        /// The width in pixels.
+        width: Option<u32>,
+        /// The height in pixels.
+        height: Option<u32>,
+    },
+    /// Any other file.
+    File,
 }
 
 /// One run of a message body: plain text, an agent mention, or inline code.
