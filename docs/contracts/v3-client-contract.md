@@ -594,3 +594,14 @@ A surface's `agents[]` in `GET /surfaces` keeps an archived agent's wiring, so U
 Fixture: `testdata/v3/agents.json` gains `"archived_at": null` on each agent and one archived agent.
 
 Additive for a client that ignores the field, except that a post addressed to an archived agent now gets the notice and no answer.
+
+## v3.22 additions: a reply addresses the agent it replies to
+
+Agreed 2026-12-03 with Pavel. A reply to an agent's message reaches that agent, as a reply to an agent's bot does in Telegram. Before, a reply only quoted the message, and with no `addressed_agent_id` the surface's lead answered.
+
+- A post (`POST /surfaces/{id}/messages`, `POST /surfaces/{id}/voice`) with a `reply_to_message_id` that names a message an agent wrote, and with no `addressed_agent_id`, is addressed to that agent: it routes like a mention of the author (v3.0), and the stored message carries the author as its `addressed_agent_id`.
+- An explicit `addressed_agent_id` still wins.
+- A reply to a user message or to a notice the daemon wrote addresses nobody, as before.
+- A reply to the lead's message, or to an agent not wired in the surface, goes to the lead, as a mention of such an agent does.
+
+No new field, frame or fixture. A client no longer needs to set `addressed_agent_id` for a reply.

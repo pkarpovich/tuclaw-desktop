@@ -1638,8 +1638,18 @@ impl World {
                 ));
             }
         }
+        let mut addressed = post.addressed_agent_id;
+        if addressed.is_none()
+            && let Some(quoted) = reply_to
+        {
+            for message in &self.messages {
+                if message.id == quoted && message.author.kind == AuthorKind::Agent {
+                    addressed = message.author.agent_id;
+                }
+            }
+        }
         let mut wired = None;
-        if let Some(addressed) = post.addressed_agent_id {
+        if let Some(addressed) = addressed {
             for wiring in &found.agents {
                 if wiring.agent_id == addressed {
                     wired = Some(addressed);
@@ -1661,11 +1671,11 @@ impl World {
             Channel::Desktop,
             Some(post.client_message_id.clone()),
         );
-        message.addressed_agent_id = post.addressed_agent_id;
+        message.addressed_agent_id = addressed;
         message.attachments = attachments.clone();
         message.reply_to_message_id = reply_to;
         if let Some(stored) = self.messages.last_mut() {
-            stored.addressed_agent_id = post.addressed_agent_id;
+            stored.addressed_agent_id = addressed;
             stored.attachments = attachments;
             stored.reply_to_message_id = reply_to;
         }
@@ -4017,6 +4027,66 @@ mod tests {
             vec!["Lights off?".to_string(), "@home is archived.".to_string()]
         );
         assert_eq!(started, 0);
+    }
+
+    fn reply_wakes(
+        mock: &MockTransport,
+        client: &Client,
+        author: i64,
+    ) -> (AgentId, Option<AgentId>) {
+        let mut connection = connected(mock, client, vec![SurfaceId(1)]);
+        mock.agent_posts(SurfaceId(1), AgentId(author), "The digest is ready.");
+        mock.play_all();
+        let mut quoted = None;
+        for frame in drain(&mut connection) {
+            if let Frame::MessageCreated(created) = frame {
+                quoted = Some(created.message.id);
+            }
+        }
+        let quoted = quoted.expect("the agent's post arrived");
+        let reply = Post {
+            text: "Send it to me".into(),
+            addressed_agent_id: None,
+            client_message_id: ClientMessageId::random(),
+            reply_to_message_id: Some(quoted),
+        };
+        let posted = block_on(client.post(SurfaceId(1), &reply)).expect("posted");
+        mock.play_all();
+        let mut woken = None;
+        let mut addressed = None;
+        for frame in drain(&mut connection) {
+            if let Frame::RunStarted(started) = &frame
+                && woken.is_none()
+            {
+                woken = Some(started.body.agent_id);
+            }
+            if let Frame::MessageCreated(created) = frame
+                && created.message.id == posted.message_id
+            {
+                addressed = created.message.addressed_agent_id;
+            }
+        }
+        (woken.expect("a run started"), addressed)
+    }
+
+    #[test]
+    fn a_reply_to_an_agent_message_wakes_its_author() {
+        let (mock, client) = stepped();
+        assert_eq!(
+            reply_wakes(&mock, &client, 3),
+            (AgentId(3), Some(AgentId(3))),
+            "Magnet Feed is wired in General, so its reply reaches it"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_an_unwired_author_goes_to_the_lead_but_names_the_author() {
+        let (mock, client) = stepped();
+        assert_eq!(
+            reply_wakes(&mock, &client, 2),
+            (AgentId(1), Some(AgentId(2))),
+            "Home is not wired in General, so Jarvis answers"
+        );
     }
 
     #[test]
