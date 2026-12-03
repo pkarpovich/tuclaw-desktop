@@ -600,6 +600,7 @@ mod tests {
             &AgentPatch {
                 description: None,
                 model: ModelChange::Default,
+                archived: None,
             },
         ))
         .expect("patched");
@@ -713,7 +714,7 @@ mod tests {
             (
                 409,
                 r#"{"error": {"code": "conflict", "message": "x"}}"#,
-                ApiError::Conflict,
+                ApiError::Conflict("x".into()),
             ),
             (
                 503,
@@ -824,7 +825,7 @@ mod tests {
         );
         assert_eq!(
             within(client(&daemon).interrupt(&run)),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict("not live".into()))
         );
     }
 

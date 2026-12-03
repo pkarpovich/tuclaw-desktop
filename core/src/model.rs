@@ -96,6 +96,8 @@ pub enum AgentStatus {
     Idle,
     /// The agent is working on the described task.
     Busy(String),
+    /// The agent is archived: it receives nothing until it is unarchived.
+    Archived,
 }
 
 /// An agent the workspace can talk to.

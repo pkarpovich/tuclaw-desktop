@@ -565,3 +565,32 @@ Agreed 2026-12-03 with the desktop; Pavel agreed to the whole of it. The desktop
 - Everything else about pushes is as in v3.11.
 
 No new field, frame or fixture. A client sees the cursor move through the `surface.read` frame it already handles.
+
+## v3.21 additions: archived agents
+
+Agreed 2026-12-03 with Pavel. An agent that is no longer needed is archived: it stays in the database with its history, its wiring and its tasks, but it receives nothing and other agents do not see it. Unarchiving brings it back as it was, except that its tasks stay paused.
+
+**Reading.** Every agent in `GET /agents` gains `archived_at`: the time it was archived, or `null`. The list still holds every agent, because a client names and pictures the authors of old messages from it. A client hides the archived ones from its agent page, its counts and its `@` suggestions, shows them apart and offers Unarchive there.
+
+A surface's `agents[]` in `GET /surfaces` keeps an archived agent's wiring, so Unarchive brings the agent back where it was. A client takes the flag from `GET /agents`.
+
+**Writing.** `PATCH /agents/{id}` takes `"archived": true|false` beside `description` and `model` (v3.3). It answers `200` with the agent in the `GET /agents` shape.
+
+- Archiving an agent that is the lead of a surface where other agents are wired = `409 conflict`, with a message that names the surface. Make another agent the lead first (`PUT /surfaces/{sid}/agents/{aid}` with `role: lead`), then archive.
+- Archiving an agent that is the only agent of a surface archives that surface too, in the same transaction (`archived_at` on the surface, v3.7). A client warns before it sends the request; it can tell the case from `GET /surfaces` (the agent is the surface's only entry in `agents[]`).
+- Archiving an agent that is working (it has a live run or a message it has not taken yet) = `409 conflict`: try again when it is idle.
+- Archiving pauses the agent's `active` tasks. Unarchiving leaves them paused.
+- Archiving an archived agent, or unarchiving an active one, changes nothing and answers `200`.
+- Unarchiving does not unarchive any surface.
+- The surfaces that change send `surface.updated` frames. There is no frame for the agent: a client refetches `GET /agents` after its write, as in v3.3.
+
+**What an archived agent receives.** Nothing.
+
+- A message that addresses it (`addressed_agent_id`, a mention) is stored. A client does not offer an archived agent in its `@` suggestions, but a message that names one anyway is stored, wakes no agent and gets a `notice` in the surface: `@<ident> is archived.` The post answers `202` with `input_id: null` and `agent_id: null`, as for a surface with no agent (v3.15).
+- A message with no address in a surface whose lead is archived cannot happen: the lead cannot be archived while other agents are wired, and a surface whose only agent is archived is archived with it. If one arrives in such an archived surface, it gets the same notice.
+- Another agent cannot ask it (`send_to_agent` answers the tool error `send_to_agent failed: @<ident> is archived`), and it is not in any agent's roster or channel list.
+- The nightly dream skips it.
+
+Fixture: `testdata/v3/agents.json` gains `"archived_at": null` on each agent and one archived agent.
+
+Additive for a client that ignores the field, except that a post addressed to an archived agent now gets the notice and no answer.

@@ -1157,6 +1157,93 @@ impl World {
         });
     }
 
+    fn archived_ident(&self, agent: AgentId) -> Option<String> {
+        for candidate in &self.agents {
+            if candidate.id == agent && candidate.archived_at.is_some() {
+                return Some(candidate.ident.clone());
+            }
+        }
+        None
+    }
+
+    fn system_notice(&mut self, surface: SurfaceId, text: &str) -> Message {
+        Message {
+            id: self.next_message(),
+            surface_id: surface,
+            kind: MessageKind::Notice,
+            author: Author {
+                kind: AuthorKind::System,
+                agent_id: Some(AgentId(0)),
+            },
+            addressed_agent_id: None,
+            reply_to_message_id: None,
+            text: text.into(),
+            run_id: None,
+            origin: "system".into(),
+            channel: None,
+            client_message_id: None,
+            created_at: self.now,
+            run_summary: None,
+            attachments: Vec::new(),
+            suggested_replies: None,
+        }
+    }
+
+    fn set_archived(
+        &mut self,
+        agent: AgentId,
+        index: usize,
+        archived: bool,
+    ) -> Result<(), ApiError> {
+        if !archived {
+            self.agents[index].archived_at = None;
+            return Ok(());
+        }
+        if self.agents[index].archived_at.is_some() {
+            return Ok(());
+        }
+        let ident = self.agents[index].ident.clone();
+        for run in &self.runs {
+            if run.agent == agent && run.finished_at.is_none() {
+                return Err(ApiError::Conflict(format!(
+                    "@{ident} is working, try again when it is idle"
+                )));
+            }
+        }
+        let mut sole = Vec::new();
+        for (position, surface) in self.surfaces.iter().enumerate() {
+            if surface.archived_at.is_some() {
+                continue;
+            }
+            if surface.lead_agent_id == Some(agent) && surface.agents.len() > 1 {
+                return Err(ApiError::Conflict(format!(
+                    "@{ident} leads #{}: make another agent the lead first",
+                    surface.name
+                )));
+            }
+            if let [only] = surface.agents.as_slice()
+                && only.agent_id == agent
+            {
+                sole.push(position);
+            }
+        }
+        let now = self.now;
+        for position in &sole {
+            self.surfaces[*position].archived_at = Some(now);
+        }
+        for task in &mut self.tasks {
+            if task.agent_id == Some(agent) && task.status == TaskStatus::Active {
+                task.status = TaskStatus::Paused;
+            }
+        }
+        self.agents[index].archived_at = Some(now);
+        for position in sole {
+            let surface = self.surfaces[position].id;
+            self.announce_surface(surface);
+        }
+        Ok(())
+    }
+
     fn next_message(&mut self) -> MessageId {
         self.next_message += 1;
         MessageId(self.next_message)
@@ -1530,7 +1617,7 @@ impl World {
     ) -> Result<Posted, ApiError> {
         if let Some((first, posted)) = self.posted.get(&post.client_message_id) {
             if *first != surface {
-                return Err(ApiError::Conflict);
+                return Err(ApiError::Conflict(String::new()));
             }
             return Ok(*posted);
         }
@@ -1582,6 +1669,19 @@ impl World {
             stored.attachments = attachments;
             stored.reply_to_message_id = reply_to;
         }
+        if let Some(ident) = self.archived_ident(agent) {
+            let posted = Posted {
+                message_id: message.id,
+                input_id: None,
+                agent_id: None,
+            };
+            self.posted
+                .insert(post.client_message_id, (surface, posted));
+            let notice = self.system_notice(surface, &format!("@{ident} is archived."));
+            self.queue.push_back(Script::Created(message));
+            self.queue.push_back(Script::Created(notice));
+            return Ok(posted);
+        }
         let input = self.next_input();
         let posted = Posted {
             message_id: message.id,
@@ -1631,7 +1731,7 @@ impl World {
         };
         if let Some((first, posted)) = self.posted.get(&client_message_id) {
             if *first != answer.surface_id {
-                return Err(ApiError::Conflict);
+                return Err(ApiError::Conflict(String::new()));
             }
             return Ok(*posted);
         }
@@ -1646,7 +1746,7 @@ impl World {
             )));
         }
         if !replies.open {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let post = Post {
             text: option,
@@ -1697,7 +1797,7 @@ impl World {
 
     fn interrupt(&mut self, run: &RunId) -> Result<(), ApiError> {
         if self.live(run).is_none() {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let mut kept = VecDeque::new();
         for script in self.queue.drain(..) {
@@ -2108,7 +2208,7 @@ impl World {
             return Err(ApiError::NotFound);
         };
         if self.tasks[index].status != from {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         self.tasks[index].status = to;
         to_json(&self.tasks[index])
@@ -2493,6 +2593,14 @@ impl World {
             Some(Value::String(spec)) => Some(spec.clone()),
             Some(_) => return Err(ApiError::Invalid("model must be a string or null".into())),
         };
+        let archived = match fields.get("archived") {
+            None => None,
+            Some(Value::Bool(archived)) => Some(*archived),
+            Some(_) => return Err(ApiError::Invalid("archived must be a boolean".into())),
+        };
+        if let Some(archived) = archived {
+            self.set_archived(agent, index, archived)?;
+        }
         let stored = &mut self.agents[index];
         if let Some(description) = description {
             stored.description = description;
@@ -2544,7 +2652,7 @@ impl World {
             }
             Role::Mention => {
                 if target.lead_agent_id == Some(agent) {
-                    return Err(ApiError::Conflict);
+                    return Err(ApiError::Conflict(String::new()));
                 }
             }
             Role::Unknown => return Err(ApiError::Invalid("role must be lead or mention".into())),
@@ -2572,7 +2680,7 @@ impl World {
         self.agent_index(agent)?;
         let target = &mut self.surfaces[index];
         if target.lead_agent_id == Some(agent) {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let mut kept = Vec::new();
         for wiring in std::mem::take(&mut target.agents) {
@@ -3335,6 +3443,7 @@ fn seed_agents() -> Vec<Agent> {
                 live_run: None,
                 home_surface_id: home.map(SurfaceId),
                 avatar_url: None,
+                archived_at: None,
             }
         };
     vec![
@@ -3567,7 +3676,7 @@ mod tests {
         let resumed = block_on(client.set_task_paused(&lights, Pause::Resume)).expect("resumes");
         assert_eq!(resumed.status, TaskStatus::Active);
         let again = block_on(client.set_task_paused(&lights, Pause::Resume));
-        let Err(ApiError::Conflict) = again else {
+        let Err(ApiError::Conflict(_)) = again else {
             panic!("resuming an active automation conflicts");
         };
         let paused = block_on(client.set_task_paused(&lights, Pause::Pause)).expect("pauses");
@@ -3810,6 +3919,106 @@ mod tests {
         assert_eq!(copies, 1);
     }
 
+    fn archive(client: &Client, agent: i64, archived: bool) -> Result<Agent, ApiError> {
+        block_on(client.update_agent(
+            AgentId(agent),
+            &AgentPatch {
+                description: None,
+                model: ModelChange::Keep,
+                archived: Some(archived),
+            },
+        ))
+    }
+
+    #[test]
+    fn archiving_refuses_a_lead_with_company_and_a_working_agent() {
+        let (_mock, client) = stepped();
+        let Err(ApiError::Conflict(lead)) = archive(&client, 1, true) else {
+            panic!("the lead of General with Magnet Feed wired is refused");
+        };
+        assert!(lead.contains("#General"), "{lead}");
+        let Err(ApiError::Conflict(working)) = archive(&client, 3, true) else {
+            panic!("an agent with a live run is refused");
+        };
+        assert!(working.contains("working"), "{working}");
+    }
+
+    #[test]
+    fn archiving_the_only_agent_archives_its_surface_and_pauses_its_tasks() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(3)]);
+        let archived = archive(&client, 2, true).expect("Home is archived");
+        assert!(archived.archived_at.is_some());
+        let mut updated = Vec::new();
+        for frame in drain(&mut connection) {
+            if let Frame::SurfaceUpdated(update) = frame {
+                updated.push((update.surface.id, update.surface.archived_at.is_some()));
+            }
+        }
+        assert_eq!(updated, vec![(SurfaceId(3), true)]);
+        let tasks = block_on(client.tasks(TaskScope::Recent)).expect("tasks");
+        for task in tasks {
+            if task.agent_id == Some(AgentId(2)) {
+                assert_ne!(task.status, TaskStatus::Active, "{:?}", task.id);
+            }
+        }
+        let restored = archive(&client, 2, false).expect("Home is back");
+        assert_eq!(restored.archived_at, None);
+        let surfaces = block_on(client.surfaces()).expect("surfaces");
+        let home = surfaces
+            .iter()
+            .find(|surface| surface.id == SurfaceId(3))
+            .expect("Smart Home");
+        assert!(
+            home.archived_at.is_some(),
+            "unarchiving leaves the surface archived"
+        );
+    }
+
+    #[test]
+    fn a_post_to_an_archived_agent_is_kept_with_a_notice_and_wakes_nobody() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(3)]);
+        archive(&client, 2, true).expect("Home is archived");
+        drain(&mut connection);
+        let posted = block_on(client.post(SurfaceId(3), &post("Lights off?", Some(AgentId(2)))))
+            .expect("posted");
+        assert_eq!((posted.input_id, posted.agent_id), (None, None));
+        mock.play_all();
+        let mut texts = Vec::new();
+        let mut started = 0;
+        for frame in drain(&mut connection) {
+            match frame {
+                Frame::MessageCreated(created) => texts.push(created.message.text),
+                Frame::RunStarted(_) => started += 1,
+                Frame::Hello(_) => {}
+                Frame::Gap(_) => {}
+                Frame::RunSnapshot(_) => {}
+                Frame::StepText(_) => {}
+                Frame::ToolStarted(_) => {}
+                Frame::ToolFinished(_) => {}
+                Frame::Task(_) => {}
+                Frame::Status(_) => {}
+                Frame::RunReset(_) => {}
+                Frame::RunFinished(_) => {}
+                Frame::TaskFired(_) => {}
+                Frame::SurfaceRead(_) => {}
+                Frame::SurfaceUpdated(_) => {}
+                Frame::GroupsChanged(_) => {}
+                Frame::ChainUpdated(_) => {}
+                Frame::TextDelta(_) => {}
+                Frame::InputAccepted(_) => {}
+                Frame::InputClaimed(_) => {}
+                Frame::Unknown(_) => {}
+            }
+        }
+        assert_eq!(
+            texts,
+            vec!["Lights off?".to_string(), "@home is archived.".to_string()]
+        );
+        assert_eq!(started, 0);
+    }
+
     #[test]
     fn a_post_plays_the_contract_order_with_the_answer_before_the_finish() {
         let (mock, client) = stepped();
@@ -3951,7 +4160,7 @@ mod tests {
         assert_eq!(mock.pending(), pending);
         assert_eq!(
             block_on(client.post(SurfaceId(3), &first)),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         assert_eq!(mock.pending(), pending);
     }
@@ -3991,7 +4200,7 @@ mod tests {
                 answer.id,
                 &tap("Skip", "c0ffee00-0000-4000-8000-000000000002")
             )),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         let page = block_on(client.messages(SurfaceId(1), 200)).expect("page");
         let mut reread = None;
@@ -4132,7 +4341,10 @@ mod tests {
         };
         assert_eq!(finished.body.terminal_reason, "interrupted");
         assert!(!finished.body.is_error);
-        assert_eq!(block_on(client.interrupt(&run)), Err(ApiError::Conflict));
+        assert_eq!(
+            block_on(client.interrupt(&run)),
+            Err(ApiError::Conflict(String::new()))
+        );
         let detail = block_on(client.run(&run)).expect("the run");
         assert_eq!(detail.run.status, RunStatus::Interrupted);
     }
@@ -4389,6 +4601,7 @@ mod tests {
             &AgentPatch {
                 description: Some("Pulls releases".into()),
                 model: ModelChange::Set("opus[1m]:high".into()),
+                archived: None,
             },
         ))
         .expect("patched");
@@ -4399,6 +4612,7 @@ mod tests {
             &AgentPatch {
                 description: None,
                 model: ModelChange::Default,
+                archived: None,
             },
         ))
         .expect("reset");
@@ -4409,6 +4623,7 @@ mod tests {
             &AgentPatch {
                 description: Some("x".repeat(DESCRIPTION_LIMIT + 1)),
                 model: ModelChange::Keep,
+                archived: None,
             },
         ));
         assert!(matches!(long, Err(ApiError::Invalid(_))));
@@ -4417,6 +4632,7 @@ mod tests {
             &AgentPatch {
                 description: None,
                 model: ModelChange::Keep,
+                archived: None,
             },
         ));
         assert_eq!(unknown, Err(ApiError::NotFound));
@@ -4459,7 +4675,7 @@ mod tests {
         assert_eq!(leads, 1);
         assert_eq!(
             block_on(client.remove_wiring(surface, fresh)),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         let demoted = block_on(client.set_wiring(
             surface,
@@ -4469,7 +4685,7 @@ mod tests {
                 listens: true,
             },
         ));
-        assert_eq!(demoted, Err(ApiError::Conflict));
+        assert_eq!(demoted, Err(ApiError::Conflict(String::new())));
         block_on(client.remove_wiring(surface, old_lead)).expect("the demoted lead leaves");
         block_on(client.remove_wiring(surface, old_lead)).expect("removing twice is fine");
         let after = block_on(client.surfaces()).expect("surfaces");

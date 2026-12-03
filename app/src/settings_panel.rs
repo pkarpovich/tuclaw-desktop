@@ -2,12 +2,12 @@ use gpui::{
     Anchor, AnyElement, App, Context, Div, Entity, FontWeight, IntoElement, PathPromptOptions,
     Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
-use gpui_kit::base::Popover;
 use gpui_kit::base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::base::{Button, Popover};
 use tuclaw_core::model::{AgentId, AgentStatus};
 use tuclaw_core::v3::{self, Role};
 
-use crate::agent_settings::{Field, Joinable, Saving, Settings, Toast, TopicRow};
+use crate::agent_settings::{Archiving, Field, Joinable, Saving, Settings, Toast, TopicRow};
 use crate::control::{self, AvatarSize, Face, avatar, button, row_button};
 use crate::form::{error_line, field_frame, label, saving_label, upload_failure};
 use crate::icon::{Glyph, icon};
@@ -23,7 +23,14 @@ pub struct SettingsPanel {
     agent: AgentId,
     description: Entity<TextareaState>,
     model: Entity<InputState>,
+    step: ArchiveStep,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveStep {
+    Idle,
+    Confirm,
 }
 
 impl SettingsPanel {
@@ -59,6 +66,7 @@ impl SettingsPanel {
             agent,
             description,
             model,
+            step: ArchiveStep::Idle,
             _subscriptions: subscriptions,
         }
     }
@@ -652,13 +660,21 @@ impl Render for SettingsPanel {
             .home_surface_id
             .and_then(|surface| state.surface_name(surface));
         let busy = known.live_run.is_some();
-        let (description_error, model_error) = match error {
+        let (description_error, model_error, archive_error) = match error {
             Some(error) => match error.field {
-                Field::Description => (Some(error.message), None),
-                Field::Model => (None, Some(error.message)),
-                Field::Name => (None, None),
+                Field::Description => (Some(error.message), None, None),
+                Field::Model => (None, Some(error.message), None),
+                Field::Archive => (None, None, Some(error.message)),
+                Field::Name => (None, None, None),
             },
-            None => (None, None),
+            None => (None, None, None),
+        };
+        let archive = Archive {
+            name: known.name.clone(),
+            archived: known.archived_at.is_some(),
+            led: state.led_with_others(agent),
+            alone: state.alone_in(agent),
+            error: archive_error,
         };
         let header = self.header(back, SharedString::from(known.name.clone()), &saving, cx);
         let identity = self.identity(face, &known, cx);
@@ -688,7 +704,8 @@ impl Render for SettingsPanel {
                     .child(self.status_block(status, home, busy, cx))
                     .child(description)
                     .child(model)
-                    .child(topics),
+                    .child(topics)
+                    .child(self.archive_block(archive, cx)),
             )
             .child(
                 div()
@@ -712,7 +729,120 @@ impl Render for SettingsPanel {
     }
 }
 
+struct Archive {
+    name: String,
+    archived: bool,
+    led: Vec<String>,
+    alone: Vec<String>,
+    error: Option<String>,
+}
+
 impl SettingsPanel {
+    fn archive_block(&self, archive: Archive, cx: &mut Context<Self>) -> Div {
+        let Archive {
+            name,
+            archived,
+            led,
+            alone,
+            error,
+        } = archive;
+        let agent = self.agent;
+        let note = |text: String| {
+            div()
+                .text_size(px(12.5))
+                .text_color(theme::text_secondary())
+                .child(SharedString::from(text))
+        };
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pt(px(14.))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .child(cell_label("Archive"));
+        if archived {
+            block =
+                block
+                    .child(note(
+                        "Archived: it receives nothing, and its tasks stay paused.".to_string(),
+                    ))
+                    .child(settings_button("settings-unarchive", "Unarchive").on_click(
+                        cx.listener(move |panel, _event, _window, cx| {
+                            panel.state.update(cx, |state, cx| {
+                                state.archive_agent(agent, Archiving::Unarchive, cx)
+                            });
+                        }),
+                    ));
+        } else if !led.is_empty() {
+            block = block.child(
+                note(format!(
+                    "Leads {} with other agents. Make another agent the lead before archiving.",
+                    hashes(&led)
+                ))
+                .debug_selector(|| "settings-archive-blocked".to_string()),
+            );
+        } else {
+            match self.step {
+                ArchiveStep::Idle => {
+                    block = block.child(
+                        settings_button("settings-archive", "Archive agent").on_click(cx.listener(
+                            |panel, _event, _window, cx| {
+                                panel.step = ArchiveStep::Confirm;
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                ArchiveStep::Confirm => {
+                    block = block.child(note(format!(
+                        "Archive {name}? It stops receiving messages, and its active tasks pause."
+                    )));
+                    if !alone.is_empty() {
+                        block = block.child(
+                            note(format!("{} will be archived too.", hashes(&alone)))
+                                .debug_selector(|| "settings-archive-alone".to_string()),
+                        );
+                    }
+                    block = block.child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                settings_button("settings-archive-confirm", "Archive")
+                                    .bg(theme::accent())
+                                    .text_color(theme::chip_text())
+                                    .on_click(cx.listener(move |panel, _event, _window, cx| {
+                                        panel.step = ArchiveStep::Idle;
+                                        panel.state.update(cx, |state, cx| {
+                                            state.archive_agent(agent, Archiving::Archive, cx)
+                                        });
+                                    })),
+                            )
+                            .child(
+                                settings_button("settings-archive-cancel", "Cancel").on_click(
+                                    cx.listener(|panel, _event, _window, cx| {
+                                        panel.step = ArchiveStep::Idle;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+                }
+            }
+        }
+        if let Some(error) = error {
+            block = block.child(
+                div()
+                    .debug_selector(|| "settings-archive-error".to_string())
+                    .text_size(px(12.))
+                    .text_color(theme::accent())
+                    .child(SharedString::from(error)),
+            );
+        }
+        block
+    }
+
     fn status_block(
         &self,
         status: (SharedString, gpui::Hsla),
@@ -817,8 +947,30 @@ fn status_of(people: &People, agent: AgentId) -> (SharedString, gpui::Hsla) {
             theme::status_busy(),
         ),
         Some(AgentStatus::Idle) => (SharedString::new_static("Idle"), theme::status_idle()),
+        Some(AgentStatus::Archived) => (SharedString::new_static("Archived"), theme::text_muted()),
         None => (SharedString::new_static("Unknown"), theme::text_muted()),
     }
+}
+
+fn hashes(names: &[String]) -> String {
+    let mut tagged = Vec::new();
+    for name in names {
+        tagged.push(format!("#{name}"));
+    }
+    tagged.join(", ")
+}
+
+fn settings_button(selector: &'static str, label: &'static str) -> Button {
+    button(selector)
+        .self_start()
+        .px(px(12.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme::border())
+        .text_size(px(12.5))
+        .hover(|style| style.bg(theme::sunken()))
+        .child(label)
 }
 
 fn cell_label(text: &'static str) -> Div {
@@ -952,6 +1104,55 @@ mod tests {
         let (_shell, cx) = cx.add_window_view(move |window, cx| Shell::new(built, window, cx));
         cx.run_until_parked();
         (state, cx)
+    }
+
+    #[gpui::test]
+    fn archiving_the_only_agent_of_a_channel_warns_and_archives_both(cx: &mut TestAppContext) {
+        let (state, cx) = opened(cx, AgentId(2));
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1600.)));
+        click(cx, "settings-archive");
+        assert!(
+            cx.debug_bounds("settings-archive-alone").is_some(),
+            "Smart Home goes with it"
+        );
+        click(cx, "settings-archive-confirm");
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            let home = state.directory_agent(AgentId(2)).expect("Home");
+            assert!(home.archived_at.is_some());
+            let mut names = Vec::new();
+            for channel in state.channels() {
+                names.push(channel.name.clone());
+            }
+            assert!(!names.contains(&"Smart Home".to_string()), "{names:?}");
+        });
+        click(cx, "settings-unarchive");
+        state.read_with(cx, |state, _cx| {
+            let home = state.directory_agent(AgentId(2)).expect("Home");
+            assert_eq!(home.archived_at, None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_lead_with_other_agents_cannot_be_archived(cx: &mut TestAppContext) {
+        let (_state, cx) = opened(cx, AgentId(1));
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1600.)));
+        assert!(cx.debug_bounds("settings-archive-blocked").is_some());
+        assert!(cx.debug_bounds("settings-archive").is_none());
+    }
+
+    #[gpui::test]
+    fn a_refused_archive_shows_the_daemon_reason(cx: &mut TestAppContext) {
+        let (state, cx) = opened(cx, AgentId(3));
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1600.)));
+        click(cx, "settings-archive");
+        click(cx, "settings-archive-confirm");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-archive-error").is_some());
+        state.read_with(cx, |state, _cx| {
+            let error = state.field_error().expect("the refusal is kept");
+            assert!(error.message.contains("working"), "{}", error.message);
+        });
     }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {

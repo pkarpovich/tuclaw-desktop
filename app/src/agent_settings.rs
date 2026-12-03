@@ -38,6 +38,43 @@ pub enum Field {
     Name,
     Description,
     Model,
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archiving {
+    Archive,
+    Unarchive,
+}
+
+pub fn led_with_others(surfaces: &[v3::Surface], agent: AgentId) -> Vec<String> {
+    let wanted = link::v3_agent_id(agent);
+    let mut names = Vec::new();
+    for surface in surfaces {
+        if surface.archived_at.is_none()
+            && surface.lead_agent_id == Some(wanted)
+            && surface.agents.len() > 1
+        {
+            names.push(surface.name.clone());
+        }
+    }
+    names
+}
+
+pub fn alone_in(surfaces: &[v3::Surface], agent: AgentId) -> Vec<String> {
+    let wanted = link::v3_agent_id(agent);
+    let mut names = Vec::new();
+    for surface in surfaces {
+        if surface.archived_at.is_some() {
+            continue;
+        }
+        if let [only] = surface.agents.as_slice()
+            && only.agent_id == wanted
+        {
+            names.push(surface.name.clone());
+        }
+    }
+    names
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

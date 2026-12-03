@@ -17,7 +17,7 @@ use tuclaw_core::v3::{
 };
 
 use crate::agent_settings::{
-    self, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
+    self, Archiving, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
 };
 use crate::attention::{IDLE_LIMIT, Idle, NoIdle};
 use crate::audio::{self, Pcm, PeakCache, Speaker, Waveform};
@@ -1415,14 +1415,7 @@ impl AppState {
     }
 
     pub fn wired_agents(&self, channel: ChannelId) -> usize {
-        let surface = link::surface_id(channel);
-        let mut count = 0;
-        for candidate in &self.surfaces {
-            if candidate.id == surface {
-                count = candidate.agents.len();
-            }
-        }
-        count
+        self.wired_directory(channel).len()
     }
 
     pub fn is_expanded(&self, message: MessageId) -> bool {
@@ -2068,6 +2061,7 @@ impl AppState {
         let patch = v3::AgentPatch {
             description: Some(text),
             model: v3::ModelChange::Keep,
+            archived: None,
         };
         self.update_agent(agent, patch, Field::Description, cx);
     }
@@ -2093,8 +2087,29 @@ impl AppState {
         let patch = v3::AgentPatch {
             description: None,
             model,
+            archived: None,
         };
         self.update_agent(agent, patch, Field::Model, cx);
+    }
+
+    pub fn archive_agent(&mut self, agent: AgentId, archiving: Archiving, cx: &mut Context<Self>) {
+        let patch = v3::AgentPatch {
+            description: None,
+            model: v3::ModelChange::Keep,
+            archived: Some(match archiving {
+                Archiving::Archive => true,
+                Archiving::Unarchive => false,
+            }),
+        };
+        self.update_agent(agent, patch, Field::Archive, cx);
+    }
+
+    pub fn led_with_others(&self, agent: AgentId) -> Vec<String> {
+        agent_settings::led_with_others(&self.surfaces, agent)
+    }
+
+    pub fn alone_in(&self, agent: AgentId) -> Vec<String> {
+        agent_settings::alone_in(&self.surfaces, agent)
     }
 
     fn update_agent(
@@ -2769,7 +2784,7 @@ impl AppState {
                 self.posted(client_message_id, Ok(posted), option, cx);
                 return;
             }
-            Err(v3::ApiError::Conflict) => Choice::Closed,
+            Err(v3::ApiError::Conflict(_)) => Choice::Closed,
             Err(_error) => Choice::Open,
         };
         let mut local = None;
@@ -2864,7 +2879,7 @@ impl AppState {
             }
             for wiring in &candidate.agents {
                 for agent in &self.directory {
-                    if agent.id == wiring.agent_id {
+                    if agent.id == wiring.agent_id && agent.archived_at.is_none() {
                         wired.push(agent);
                     }
                 }
@@ -3494,7 +3509,7 @@ fn failure_reason(error: &v3::ApiError) -> String {
         v3::ApiError::Refused { code: _, message } => message.clone(),
         v3::ApiError::Unauthorized => error.to_string(),
         v3::ApiError::NotFound => error.to_string(),
-        v3::ApiError::Conflict => error.to_string(),
+        v3::ApiError::Conflict(message) => message.clone(),
         v3::ApiError::Unavailable => error.to_string(),
         v3::ApiError::Transport(_) => error.to_string(),
         v3::ApiError::Decode(_) => error.to_string(),
@@ -3618,7 +3633,7 @@ fn voice_failure(error: &v3::ApiError) -> String {
         v3::ApiError::Refused { code: _, message } => message.clone(),
         v3::ApiError::NotFound => "the channel is gone; not sent".into(),
         v3::ApiError::Unauthorized => "the daemon rejected the token".into(),
-        v3::ApiError::Conflict => "the recording was already sent elsewhere".into(),
+        v3::ApiError::Conflict(_) => "the recording was already sent elsewhere".into(),
         v3::ApiError::Unavailable => "the daemon is unavailable; not sent".into(),
         v3::ApiError::Transport(_) => "the daemon did not answer; not sent".into(),
         v3::ApiError::Decode(_) => "the daemon answered something unexpected".into(),
@@ -3642,7 +3657,8 @@ fn field_message(error: &v3::ApiError) -> String {
         v3::ApiError::Refused { code: _, message } => message.clone(),
         v3::ApiError::NotFound => "the agent is gone".into(),
         v3::ApiError::Unauthorized => "the daemon rejected the token".into(),
-        v3::ApiError::Conflict => "the change conflicts with the current state".into(),
+        v3::ApiError::Conflict(message) if !message.is_empty() => message.clone(),
+        v3::ApiError::Conflict(_) => "the change conflicts with the current state".into(),
         v3::ApiError::Unavailable => "the daemon is unavailable; not saved".into(),
         v3::ApiError::Transport(_) => "the daemon did not answer; not saved".into(),
         v3::ApiError::Decode(_) => "the daemon answered something unexpected".into(),
@@ -4571,6 +4587,35 @@ mod tests {
         cx.run_until_parked();
         state.read_with(cx, |state, _cx| {
             assert!(state.chain_under(anchor).is_some())
+        });
+    }
+
+    #[gpui::test]
+    fn an_archived_agent_is_not_offered_or_counted(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let general = channel_named(&state, cx, "General");
+        state.update(cx, |state, _cx| {
+            for agent in &mut state.directory {
+                if agent.id == WireAgent(3) {
+                    agent.archived_at = Some(time::macros::datetime!(2026-12-03 12:00 UTC));
+                }
+            }
+            state.refresh_agents();
+        });
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.wired_agents(general), 1);
+            let mut offered = Vec::new();
+            for mention in state.mention_candidates("") {
+                offered.push(mention.ident);
+            }
+            assert!(!offered.contains(&"magnet_feed".to_string()), "{offered:?}");
+            let mut kept = false;
+            for agent in state.agents() {
+                if agent.id == AgentId(3) {
+                    kept = agent.status == AgentStatus::Archived;
+                }
+            }
+            assert!(kept, "kept for the history, marked archived");
         });
     }
 

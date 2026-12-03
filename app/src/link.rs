@@ -174,10 +174,12 @@ pub fn agent(agent: &v3::Agent, busy_on: Option<&str>) -> Agent {
         live_run: _,
         home_surface_id: _,
         avatar_url,
+        archived_at,
     } = agent;
-    let status = match busy_on {
-        Some(surface) => AgentStatus::Busy(format!("in #{surface}")),
-        None => AgentStatus::Idle,
+    let status = match (archived_at, busy_on) {
+        (Some(_), _) => AgentStatus::Archived,
+        (None, Some(surface)) => AgentStatus::Busy(format!("in #{surface}")),
+        (None, None) => AgentStatus::Idle,
     };
     let mut role = format!("@{ident}");
     if !description.is_empty() {

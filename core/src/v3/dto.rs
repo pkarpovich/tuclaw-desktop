@@ -554,6 +554,9 @@ pub struct Agent {
     /// Its avatar; `None` draws its initials.
     #[serde(default)]
     pub avatar_url: Option<AvatarUrl>,
+    /// When it was archived (v3.21); `None` while it is active.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
 }
 
 /// The person using the client, as `GET /me` answers.
@@ -623,7 +626,7 @@ impl Serialize for ModelChange {
 /// ```
 /// use tuclaw_core::v3::{AgentPatch, ModelChange};
 ///
-/// let reset = AgentPatch { description: None, model: ModelChange::Default };
+/// let reset = AgentPatch { description: None, model: ModelChange::Default, archived: None };
 /// assert_eq!(serde_json::to_string(&reset).unwrap(), r#"{"model":null}"#);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -634,6 +637,9 @@ pub struct AgentPatch {
     /// The model change.
     #[serde(skip_serializing_if = "ModelChange::is_keep")]
     pub model: ModelChange,
+    /// Archive (`true`) or unarchive (`false`) the agent (v3.21).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 /// The body of `PUT /surfaces/{id}/agents/{agent}`: how the agent is wired there.
@@ -1770,6 +1776,23 @@ mod tests {
         );
         assert_eq!(surfaces[1].last_message_at, None);
         assert_eq!(surfaces[1].live_run, None);
+    }
+
+    #[test]
+    fn an_archived_agent_carries_its_time_and_a_patch_can_archive() {
+        let agents: Vec<Agent> = serde_json::from_str(AGENTS).unwrap();
+        assert_eq!(agents[0].archived_at, None);
+        assert_eq!(agents[2].name, "Shopping");
+        assert_eq!(agents[2].archived_at, Some(datetime!(2026-11-30 18:40 UTC)));
+        let archive = AgentPatch {
+            description: None,
+            model: ModelChange::Keep,
+            archived: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_string(&archive).unwrap(),
+            r#"{"archived":true}"#
+        );
     }
 
     #[test]

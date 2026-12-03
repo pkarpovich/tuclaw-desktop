@@ -56,8 +56,9 @@ pub enum ApiError {
     NotFound,
     /// The daemon rejected the request (`400`), with its explanation.
     Invalid(String),
-    /// The request conflicts with the current state (`409`), e.g. interrupting a finished run.
-    Conflict,
+    /// The request conflicts with the current state (`409`), e.g. interrupting a finished run,
+    /// with the daemon's explanation.
+    Conflict(String),
     /// The daemon cannot serve the request right now (`503`).
     Unavailable,
     /// The daemon refused with an error code this client does not model, e.g. `too_large`.
@@ -82,7 +83,10 @@ impl ApiError {
     /// use tuclaw_core::v3::ApiError;
     ///
     /// let body = br#"{"error": {"code": "conflict", "message": "run is not live"}}"#;
-    /// assert_eq!(ApiError::from_status(409, body), ApiError::Conflict);
+    /// assert_eq!(
+    ///     ApiError::from_status(409, body),
+    ///     ApiError::Conflict("run is not live".into())
+    /// );
     /// assert_eq!(ApiError::from_status(401, b""), ApiError::Unauthorized);
     /// ```
     pub fn from_status(status: u16, body: &[u8]) -> ApiError {
@@ -99,7 +103,7 @@ impl ApiError {
             "unauthorized" => ApiError::Unauthorized,
             "not_found" => ApiError::NotFound,
             "invalid_request" => ApiError::Invalid(message),
-            "conflict" => ApiError::Conflict,
+            "conflict" => ApiError::Conflict(message),
             "unavailable" => ApiError::Unavailable,
             _ => ApiError::Refused { code, message },
         }
@@ -112,7 +116,7 @@ impl fmt::Display for ApiError {
             ApiError::Unauthorized => write!(f, "the daemon rejected the token"),
             ApiError::NotFound => write!(f, "not found"),
             ApiError::Invalid(message) => write!(f, "invalid request: {message}"),
-            ApiError::Conflict => write!(f, "conflict"),
+            ApiError::Conflict(message) => write!(f, "conflict: {message}"),
             ApiError::Unavailable => write!(f, "the daemon is unavailable"),
             ApiError::Refused { code: _, message } => write!(f, "{message}"),
             ApiError::Transport(reason) => write!(f, "transport: {reason}"),
@@ -287,7 +291,7 @@ mod tests {
             (401, "unauthorized", ApiError::Unauthorized),
             (404, "not_found", ApiError::NotFound),
             (400, "invalid_request", ApiError::Invalid("bad".into())),
-            (409, "conflict", ApiError::Conflict),
+            (409, "conflict", ApiError::Conflict("bad".into())),
             (503, "unavailable", ApiError::Unavailable),
             (
                 418,
@@ -356,7 +360,7 @@ mod tests {
             Err(ApiError::Unauthorized) => false,
             Err(ApiError::NotFound) => false,
             Err(ApiError::Invalid(_)) => false,
-            Err(ApiError::Conflict) => false,
+            Err(ApiError::Conflict(_)) => false,
             Err(ApiError::Unavailable) => false,
             Err(ApiError::Refused {
                 code: _,
