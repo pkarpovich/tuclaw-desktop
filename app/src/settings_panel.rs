@@ -809,9 +809,16 @@ impl SettingsPanel {
                             .flex()
                             .gap(px(8.))
                             .child(
-                                settings_button("settings-archive-confirm", "Archive")
+                                button("settings-archive-confirm")
+                                    .self_start()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
                                     .bg(theme::accent())
                                     .text_color(theme::chip_text())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Archive")
                                     .on_click(cx.listener(move |panel, _event, _window, cx| {
                                         panel.step = ArchiveStep::Idle;
                                         panel.state.update(cx, |state, cx| {
