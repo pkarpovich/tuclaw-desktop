@@ -443,15 +443,7 @@ fn group(calls: Vec<ToolCall>) -> Row {
     let mut status = StepStatus::Ok;
     let mut duration = Duration::ZERO;
     for call in &calls {
-        match call.status {
-            StepStatus::Error => status = StepStatus::Error,
-            StepStatus::Running => {
-                if status != StepStatus::Error {
-                    status = StepStatus::Running;
-                }
-            }
-            StepStatus::Ok => {}
-        }
+        status = call.status;
         duration += call.duration.unwrap_or(Duration::ZERO);
     }
     let first = calls.first().cloned();
@@ -1388,6 +1380,38 @@ mod tests {
             serde_json::from_str(include_str!("../../core/testdata/v3/run.json")).expect("run");
         detail.steps = steps;
         detail
+    }
+
+    #[test]
+    fn a_group_shows_the_outcome_of_its_last_call() {
+        let handoff = |seq: i64, status: &str| {
+            step(
+                seq,
+                "tool",
+                json!({"name": "mcp__tuclaw__send_to_agent", "status": status,
+                    "input": {"agent": "meetings"}}),
+            )
+        };
+        let outcome = |first: &str, last: &str| {
+            let rows = rows(&detail(vec![handoff(1, first), handoff(2, last)]), "");
+            let [
+                Row::Group {
+                    seq: _,
+                    name: _,
+                    description: _,
+                    status,
+                    duration: _,
+                    calls: _,
+                },
+            ] = rows.as_slice()
+            else {
+                panic!("two send_to_agent calls form one group, got {rows:?}");
+            };
+            *status
+        };
+        assert_eq!(outcome("error", "ok"), StepStatus::Ok);
+        assert_eq!(outcome("ok", "error"), StepStatus::Error);
+        assert_eq!(outcome("error", "running"), StepStatus::Running);
     }
 
     #[test]

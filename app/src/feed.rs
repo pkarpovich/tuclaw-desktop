@@ -98,6 +98,8 @@ impl Feed {
                 StateEvent::SelectionChanged => {
                     feed.resync(Resync::Reset, cx);
                     feed.refresh_placeholder(window, cx);
+                    feed.focus = Focus::Requested;
+                    cx.notify();
                 }
                 StateEvent::MessagesLoaded => {
                     feed.resync(Resync::Reset, cx);
@@ -1363,7 +1365,7 @@ fn empty_state() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use tuclaw_core::model::{AgentId, Author, MessageId, Span};
+    use tuclaw_core::model::{AgentId, Author, ChannelId, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
     use tuclaw_core::v3::RunState;
@@ -1392,6 +1394,23 @@ mod tests {
     }
 
     const TURTLE: &[u8] = include_bytes!("../../core/testdata/v3/media/avatar_agent.png");
+
+    #[gpui::test]
+    fn choosing_a_channel_puts_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = feed(cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        let composer_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let focus = feed.read(cx).composer.read(cx).focus_handle(cx);
+                focus.is_focused(window)
+            })
+        };
+        assert!(!composer_focused(cx));
+        state.update(cx, |state, cx| state.select(ChannelId(2), cx));
+        cx.run_until_parked();
+        assert!(composer_focused(cx), "the caret follows the chosen channel");
+    }
 
     fn posted_by_jarvis(
         mock: &MockTransport,

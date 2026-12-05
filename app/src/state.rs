@@ -887,13 +887,51 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn clear_unread_mark(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+    pub fn mark_channel_read(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.held == Some(channel) {
             self.held = None;
         }
         self.set_marked(channel, false);
-        let request = self.client.mark_read(link::surface_id(channel), None);
-        self.send_read(channel, request, cx);
+        for candidate in &mut self.channels {
+            if candidate.id == channel {
+                candidate.unread = 0;
+                candidate.replies = 0;
+            }
+        }
+        let mut loaded = None;
+        if self.selected == Some(channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 {
+                    loaded = Some(link::v3_message_id(message.id));
+                }
+            }
+        }
+        let surface = link::surface_id(channel);
+        let client = self.client.clone();
+        let newest_page = match loaded {
+            Some(_) => None,
+            None => Some(client.messages(surface, 1)),
+        };
+        cx.spawn(async move |this, cx| {
+            let newest = match (loaded, newest_page) {
+                (Some(newest), _) => Some(newest),
+                (None, Some(page)) => match page.await {
+                    Ok(page) => page.messages.last().map(|message| message.id),
+                    Err(_) => None,
+                },
+                (None, None) => None,
+            };
+            let Ok(answer) = client.mark_read(surface, newest).await else {
+                return;
+            };
+            this.update(cx, |state, cx| {
+                state.apply_read(channel, answer);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 

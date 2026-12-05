@@ -189,6 +189,11 @@ impl Sidebar {
             Highlight::On => element.bg(theme::selection()),
             Highlight::Off => element,
         };
+        let offer = if marked || unread > 0 {
+            Offer::Read
+        } else {
+            Offer::Unread
+        };
         let state = self.state.clone();
         let ChannelId(raw) = channel;
         Popover::new(SharedString::from(format!("sidebar-menu-{raw}")))
@@ -199,10 +204,9 @@ impl Sidebar {
             .content(move |_popover, _window, cx| {
                 let popover = cx.entity();
                 let state = state.clone();
-                let label = if marked {
-                    "Mark as read"
-                } else {
-                    "Mark as unread"
+                let (label, item) = match offer {
+                    Offer::Read => ("Mark as read", format!("sidebar-menu-{raw}-read")),
+                    Offer::Unread => ("Mark as unread", format!("sidebar-menu-{raw}-unread")),
                 };
                 div()
                     .flex()
@@ -214,19 +218,16 @@ impl Sidebar {
                     .border_1()
                     .border_color(theme::border())
                     .child(
-                        row_button(format!("sidebar-menu-{raw}-unread"))
+                        row_button(item)
                             .px(px(10.))
                             .py(px(6.))
                             .rounded(px(6.))
                             .text_size(px(12.5))
                             .hover(|style| style.bg(theme::sunken()))
                             .on_click(move |_event, window, cx| {
-                                state.update(cx, |state, cx| {
-                                    if marked {
-                                        state.clear_unread_mark(channel, cx);
-                                    } else {
-                                        state.mark_unread(channel, cx);
-                                    }
+                                state.update(cx, |state, cx| match offer {
+                                    Offer::Read => state.mark_channel_read(channel, cx),
+                                    Offer::Unread => state.mark_unread(channel, cx),
                                 });
                                 popover.update(cx, |popover, cx| popover.dismiss(window, cx));
                             })
@@ -234,6 +235,12 @@ impl Sidebar {
                     )
             })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offer {
+    Read,
+    Unread,
 }
 
 impl Render for Sidebar {
@@ -594,10 +601,12 @@ fn footer(people: &People, state: Entity<AppState>) -> Div {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use tuclaw_core::model::ChannelId;
+    use tuclaw_core::v3::{self, SurfaceId};
 
     use super::{Highlight, Lead, Section, Sidebar, sections};
     use crate::state::{AppState, Segment};
-    use crate::testing::loaded;
+    use crate::testing::{loaded, play};
 
     fn sidebar(cx: &mut TestAppContext) -> (Entity<AppState>, &mut VisualTestContext) {
         let (_mock, state) = loaded(cx);
@@ -744,6 +753,45 @@ mod tests {
         cx.simulate_click(item.center(), Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("sidebar-marked-Smart Home").is_some());
+    }
+
+    #[gpui::test]
+    fn the_row_menu_reads_a_channel_with_unread_messages_to_its_newest(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        mock.agent_posts(SurfaceId(3), v3::AgentId(2), "The heating is on.");
+        mock.agent_posts(SurfaceId(3), v3::AgentId(2), "The vacuum is done.");
+        play(&mock, cx);
+        let unread = |state: &Entity<AppState>, cx: &mut VisualTestContext| {
+            state.read_with(cx, |state, _cx| {
+                let mut unread = None;
+                for channel in state.channels() {
+                    if channel.id == ChannelId(3) {
+                        unread = Some((channel.unread, channel.marked));
+                    }
+                }
+                unread.expect("Smart Home is listed")
+            })
+        };
+        let built = state.clone();
+        let (_sidebar, cx) = cx.add_window_view(move |_window, cx| Sidebar::new(built, cx));
+        cx.run_until_parked();
+        let (before, _marked) = unread(&state, cx);
+        assert!(before >= 2, "{before} unread");
+        let home = cx
+            .debug_bounds("sidebar-row-Smart Home")
+            .expect("the Smart Home row is drawn");
+        cx.simulate_mouse_down(home.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(home.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sidebar-menu-3-unread").is_none());
+        let item = cx
+            .debug_bounds("sidebar-menu-3-read")
+            .expect("the menu offers mark as read");
+        cx.simulate_click(item.center(), Modifiers::default());
+        mock.pump_control();
+        mock.play_all();
+        cx.run_until_parked();
+        assert_eq!(unread(&state, cx), (0, false));
     }
 
     #[gpui::test]
