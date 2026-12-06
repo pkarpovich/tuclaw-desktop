@@ -394,7 +394,8 @@ Agreed 2026-10-07 with the watch app. The daemon pushes an alert to every regist
     "aps": {
       "alert": {"title": "General", "subtitle": "magnet_feed", "body": "the message text"},
       "sound": "default",
-      "thread-id": "surface-10"
+      "thread-id": "surface-10",
+      "mutable-content": 1
     },
     "surface_id": 10,
     "message_id": 1234,
@@ -605,3 +606,13 @@ Agreed 2026-12-03 with Pavel. A reply to an agent's message reaches that agent, 
 - A reply to the lead's message, or to an agent not wired in the surface, goes to the lead, as a mention of such an agent does.
 
 No new field, frame or fixture. A client no longer needs to set `addressed_agent_id` for a reply.
+
+## v3.23 additions: a push wakes the iPhone's notification extension
+
+Agreed 2026-12-06 with Pavel and the iPhone app. The iPhone app stores the channel list and recent messages on the device, and its Notification Service Extension fetches a pushed channel's newest messages into that store before the alert is shown.
+
+- Every push carries `"mutable-content": 1` in `aps` (see the v3.11 payload). iOS starts the app's Notification Service Extension only for a push with this key.
+- The alert, the top-level `surface_id`, `message_id` and `run_id`, the collapse id and the rule of which messages push are unchanged.
+- A device without such an extension (the watch, an older iPhone build) shows the alert as before.
+
+No new route, field or frame.
