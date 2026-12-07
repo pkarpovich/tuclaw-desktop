@@ -81,7 +81,7 @@ enum Header {
     Channel {
         name: SharedString,
         group: Option<SharedString>,
-        faces: Vec<Face>,
+        faces: Vec<(AgentId, Face)>,
     },
     Direct {
         face: Face,
@@ -1033,7 +1033,7 @@ fn header(state: &AppState) -> Header {
             let people = state.people();
             let mut faces = Vec::new();
             for agent in state.wired_ids(selected) {
-                faces.push(face_of(&people, agent));
+                faces.push((agent, face_of(&people, agent)));
             }
             Header::Channel {
                 name: SharedString::from(name.clone()),
@@ -1182,29 +1182,40 @@ enum Shown {
     Closed,
 }
 
-pub fn bar_lead(state: &AppState) -> AnyElement {
+pub fn bar_lead(entity: &Entity<AppState>, cx: &gpui::App) -> AnyElement {
+    let state = entity.read(cx);
     match header(state) {
         Header::Channel { name, group, faces } => {
-            let mut lead = div().flex().items_center().gap(px(8.)).min_w(px(0.));
+            let mut lead = div().flex().items_center().gap(px(2.)).min_w(px(0.));
             if let Some(group) = group {
+                let opener = entity.clone();
                 lead = lead
                     .child(
-                        div()
+                        crumb("bar-group")
                             .text_size(px(13.5))
                             .text_color(theme::text_label())
+                            .on_click(move |_event, _window, cx| {
+                                opener.update(cx, |state, cx| state.open_channels(cx));
+                            })
                             .child(group),
                     )
-                    .child(div().text_color(theme::text_muted()).child("/"));
+                    .child(div().px(px(2.)).text_color(theme::text_muted()).child("/"));
             }
-            lead.child(icon(Glyph::Channel, px(16.), theme::text_label()))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
-                )
-                .child(face_stack(faces))
-                .into_any_element()
+            let (_shown, on_settings) = settings_toggle(entity, cx);
+            lead.child(
+                crumb("bar-channel")
+                    .gap(px(8.))
+                    .on_click(move |_event, window, cx| on_settings(window, cx))
+                    .child(icon(Glyph::Channel, px(16.), theme::text_label()))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    ),
+            )
+            .child(face_stack(faces, &state.people(), &card::actions(entity)))
+            .into_any_element()
         }
         Header::Direct { face, name, role } => div()
             .flex()
@@ -1228,24 +1239,46 @@ pub fn bar_lead(state: &AppState) -> AnyElement {
     }
 }
 
-fn face_stack(faces: Vec<Face>) -> impl IntoElement {
+fn crumb(selector: &'static str) -> gpui_kit::base::Button {
+    button(selector)
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px(px(6.))
+        .rounded(px(7.))
+        .hover(|style| style.bg(theme::sunken()))
+}
+
+fn face_stack(
+    faces: Vec<(AgentId, Face)>,
+    people: &People,
+    actions: &card::CardActions,
+) -> impl IntoElement {
     let count = faces.len();
     let mut stack = div()
         .id("bar-agents")
         .debug_selector(|| "bar-agents".to_string())
         .flex()
         .items_center()
-        .pl(px(10.));
-    for face in faces.into_iter().take(STACK) {
-        stack = stack.child(
-            div()
-                .flex_none()
-                .ml(px(-6.))
-                .rounded(px(8.))
-                .border_2()
-                .border_color(theme::window())
-                .child(avatar(face, AvatarSize::Stack)),
-        );
+        .pl(px(14.));
+    for (agent, face) in faces.into_iter().take(STACK) {
+        let AgentId(raw) = agent;
+        let ring = div()
+            .id(SharedString::from(format!("bar-agent-{raw}-face")))
+            .relative()
+            .flex_none()
+            .rounded(px(8.))
+            .border_2()
+            .border_color(theme::window())
+            .hover(|style| style.top(px(-2.)).border_color(theme::accent()))
+            .child(avatar(face, AvatarSize::Stack));
+        stack = stack.child(div().flex_none().ml(px(-6.)).child(card::with_card(
+            format!("bar-agent-{raw}"),
+            agent,
+            ring,
+            people,
+            actions,
+        )));
     }
     if count > STACK {
         stack = stack.child(
@@ -1261,17 +1294,7 @@ fn face_stack(faces: Vec<Face>) -> impl IntoElement {
 
 const STACK: usize = 4;
 
-pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> {
-    let opener = state.clone();
-    let on_pulse: OnPulse = Rc::new(move |_window, cx| {
-        opener.update(cx, |state, cx| {
-            if state.automations_open() {
-                state.close_automations(cx);
-            } else {
-                state.open_automations(cx);
-            }
-        });
-    });
+fn settings_toggle(state: &Entity<AppState>, cx: &gpui::App) -> (Shown, OnPulse) {
     let shown = match (state.read(cx).settings(), state.read(cx).selected()) {
         (
             Some(Settings {
@@ -1294,6 +1317,21 @@ pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> 
             }
         });
     });
+    (shown, on_settings)
+}
+
+pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> {
+    let opener = state.clone();
+    let on_pulse: OnPulse = Rc::new(move |_window, cx| {
+        opener.update(cx, |state, cx| {
+            if state.automations_open() {
+                state.close_automations(cx);
+            } else {
+                state.open_automations(cx);
+            }
+        });
+    });
+    let (shown, on_settings) = settings_toggle(state, cx);
     let mut actions = Vec::new();
     if let Some(pulse) = pulse(state.read(cx)) {
         actions.push(pulse_element(pulse, on_pulse).into_any_element());

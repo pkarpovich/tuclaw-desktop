@@ -367,7 +367,7 @@ impl Shell {
                     let mut actions = feed::bar_actions(&self.state, cx);
                     let at = actions.len().saturating_sub(1);
                     actions.insert(at, search_button().into_any_element());
-                    (feed::bar_lead(state), actions)
+                    (feed::bar_lead(&self.state, cx), actions)
                 }
                 View::Agents => (
                     heading("Agents", agents::summary(&state.people())),
@@ -636,6 +636,7 @@ mod tests {
         CONTENT_INSET, GUTTER, HAIRLINE, Shell, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SIZE, ToggleSidebar,
         link_label, link_tone, traffic_light_position,
     };
+    use crate::agent_settings::Target;
     use crate::state::{AppState, View};
     use crate::testing::loaded;
 
@@ -761,6 +762,47 @@ mod tests {
         state.read_with(cx, |state, _cx| assert!(state.settings().is_some()));
         click(cx, "sidebar-agents");
         assert!(cx.debug_bounds("feed-channel-settings").is_none());
+    }
+
+    #[gpui::test]
+    fn the_breadcrumb_opens_the_channels_page_and_the_channel_settings(cx: &mut TestAppContext) {
+        let (state, cx) = shell(cx);
+        assert!(cx.debug_bounds("bar-group").is_none());
+        state.update(cx, |state, cx| state.create_group("Daily".into(), cx));
+        cx.run_until_parked();
+        let (daily, general) = state.read_with(cx, |state, _cx| {
+            (
+                state.groups()[0].id,
+                state.selected().expect("a channel is open"),
+            )
+        });
+        state.update(cx, |state, cx| state.file_channel(general, Some(daily), cx));
+        cx.run_until_parked();
+        click(cx, "bar-channel");
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                state.settings().map(|settings| settings.target),
+                Some(Target::Channel(general))
+            )
+        });
+        click(cx, "bar-channel");
+        state.read_with(cx, |state, _cx| assert!(state.settings().is_none()));
+        click(cx, "bar-group");
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Channels));
+    }
+
+    #[gpui::test]
+    fn an_agent_face_in_the_bar_opens_its_card(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let shell = gpui::AppContext::new(cx, |cx| Shell::new(built, window, cx));
+            gpui_kit::base::Root::new(shell, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-card").is_none());
+        click(cx, "bar-agent-1-trigger");
+        assert!(cx.debug_bounds("agent-card").is_some());
     }
 
     #[gpui::test]
