@@ -2924,6 +2924,14 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn wired_ids(&self, channel: ChannelId) -> Vec<AgentId> {
+        let mut ids = Vec::new();
+        for agent in self.wired_directory(channel) {
+            ids.push(link::agent_id(agent.id));
+        }
+        ids
+    }
+
     fn wired_directory(&self, channel: ChannelId) -> Vec<&v3::Agent> {
         let surface = link::surface_id(channel);
         let mut wired = Vec::new();

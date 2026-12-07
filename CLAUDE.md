@@ -46,7 +46,7 @@ Public items in `core` carry `///` docs (`rustdoc` skill); `app` items do not.
 
 **GPUI Kit is initialised before anything renders.** `main` and `testing::{mocked, seeded}` call `gpui_kit::init(cx)`, which installs the Kit theme and state `TextView` reads; a test that builds a view rendering Markdown without it panics on the missing global.
 
-**One title bar, no segments** (frame E1 of the `Navigation` canvas). `Shell::top_bar` holds the sidebar toggle over the sidebar column, then the open view's title from the content card's edge (`bar-title`: `feed::bar_lead` for a channel, `heading` with `agents::summary`, `automations_view::summary` or `channels_view::summary` otherwise), the inert `Search everything ⌘K` field in the middle (`bar-search`), the view's actions (a channel's automation pill and `···` settings chip from `feed::bar_actions`, the Channels page's `New group`) and the link status. The feed card has no header row of its own. The sidebar starts with the Agents, Automations (active and paused tasks) and Channels rows (`sidebar-agents`, `sidebar-automations`, `sidebar-channels`), highlighted by `AppState::view()`, then the channels; choosing a channel brings the conversation back.
+**One title bar, no segments** (frame E1 of the `Navigation` canvas, styled as its header option H4). `Shell::top_bar` holds the sidebar toggle over the sidebar column, then the open view's title from the content card's edge (`bar-title`: for a channel `feed::bar_lead`, a breadcrumb `<group> / # name` with up to four wired agents' avatars and `+N` (`bar-agents`); otherwise `heading` with `agents::summary`, `automations_view::summary` or `channels_view::summary`), then on the right the view's quiet actions: a channel's automation chip (`feed-automations`, green with the count, accent with the failed count), the inert search icon (`bar-search`) and the `···` settings chip, the Channels page's search icon and `New group`; the link status ends the bar as a dot, with text only when the link is not live (`link_label`). The feed card has no header row of its own. The sidebar starts with the Agents, Automations (active and paused tasks) and Channels rows (`sidebar-agents`, `sidebar-automations`, `sidebar-channels`), highlighted by `AppState::view()`, then the channels; choosing a channel brings the conversation back.
 
 ## State ownership
 
@@ -151,7 +151,7 @@ pickers, no structured message cards, no working search, no message editing or r
 mode, and no local time — grouping and the
 clock both run at UTC, because `time`'s `now_local` needs `local-offset` and is unsound in a threaded
 process. Several controls are drawn and inert on purpose — the sidebar toggle, the back/forward
-arrows, the composer's emoji and format icons, the bar's search field. Their
+arrows, the composer's emoji and format icons, the bar's search icon. Their
 inertness is a decision, not a bug; do not wire them up without being asked.
 
 `theme.rs` holds every colour. **No colour literal appears anywhere else.** The palette grows one

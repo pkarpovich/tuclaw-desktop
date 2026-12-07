@@ -28,6 +28,7 @@ use crate::message::{
 use crate::people::People;
 use crate::plain;
 use crate::runlog::{self, Disclosure, OnDisclose};
+use crate::settings_panel::face_of;
 use crate::state::{AppState, History, StateEvent};
 
 const PREFETCH: usize = 3;
@@ -79,7 +80,8 @@ enum Resync {
 enum Header {
     Channel {
         name: SharedString,
-        agents: usize,
+        group: Option<SharedString>,
+        faces: Vec<Face>,
     },
     Direct {
         face: Face,
@@ -998,7 +1000,8 @@ fn header(state: &AppState) -> Header {
     let Some(selected) = state.selected() else {
         return Header::Channel {
             name: SharedString::new_static(""),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     let mut found = None;
@@ -1011,7 +1014,7 @@ fn header(state: &AppState) -> Header {
     let Some(Channel {
         id: _,
         name,
-        group: _,
+        group,
         kind,
         unread: _,
         replies: _,
@@ -1021,14 +1024,23 @@ fn header(state: &AppState) -> Header {
     else {
         return Header::Channel {
             name: SharedString::new_static(""),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     match kind {
-        ChannelKind::Channel => Header::Channel {
-            name: SharedString::from(name.clone()),
-            agents: state.wired_agents(selected),
-        },
+        ChannelKind::Channel => {
+            let people = state.people();
+            let mut faces = Vec::new();
+            for agent in state.wired_ids(selected) {
+                faces.push(face_of(&people, agent));
+            }
+            Header::Channel {
+                name: SharedString::from(name.clone()),
+                group: group.clone().map(SharedString::from),
+                faces,
+            }
+        }
         ChannelKind::Direct(agent) => direct_header(&state.people(), *agent, name),
     }
 }
@@ -1053,7 +1065,8 @@ fn direct_header(people: &People, agent: AgentId, channel: &str) -> Header {
     else {
         return Header::Channel {
             name: SharedString::from(channel.to_string()),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     Header::Direct {
@@ -1069,7 +1082,11 @@ fn direct_header(people: &People, agent: AgentId, channel: &str) -> Header {
 
 fn placeholder(state: &AppState) -> SharedString {
     match header(state) {
-        Header::Channel { name, agents: _ } => SharedString::from(format!("Message #{name}")),
+        Header::Channel {
+            name,
+            group: _,
+            faces: _,
+        } => SharedString::from(format!("Message #{name}")),
         Header::Direct {
             face: _,
             name,
@@ -1129,40 +1146,31 @@ fn pulse_text(pulse: &Pulse) -> String {
 }
 
 fn pulse_element(pulse: Pulse, on_pulse: OnPulse) -> impl IntoElement {
-    let dot = if pulse.failed > 0 {
-        theme::accent()
+    let (wash, ink) = if pulse.failed > 0 {
+        (theme::accent_soft(), theme::accent())
     } else {
-        theme::status_idle()
+        (theme::automation_wash(), theme::automation_ink())
     };
-    let element = crate::control::action(
-        "feed-automations",
-        crate::control::Tone::Outline,
-        crate::control::Size::Medium,
-    )
-    .accessibility_label("Automations of this channel")
-    .gap(px(6.))
-    .h(px(26.))
-    .rounded(px(8.))
-    .text_color(theme::text_secondary())
-    .on_click(move |_event, window, cx| on_pulse(window, cx))
-    .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
-    .child(SharedString::from(pulse_text(&pulse)));
-    let element = if pulse.failed > 0 {
-        element.child(
-            div()
-                .px(px(6.))
-                .rounded(px(5.))
-                .bg(theme::accent())
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::chip_text())
-                .child(SharedString::from(format!("{} failed", pulse.failed))),
-        )
+    let label = if pulse.failed > 0 {
+        format!("{} · {} failed", pulse.automations, pulse.failed)
     } else {
-        element
+        pulse.automations.to_string()
     };
+    let element = button("feed-automations")
+        .accessibility_label(SharedString::from(pulse_text(&pulse)))
+        .gap(px(5.))
+        .h(px(26.))
+        .px(px(9.))
+        .rounded_full()
+        .bg(wash)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .on_click(move |_event, window, cx| on_pulse(window, cx))
+        .child(icon(Glyph::Automation, px(13.), ink))
+        .child(SharedString::from(label));
     if pulse.open {
-        element.bg(theme::selection())
+        element.border_1().border_color(ink)
     } else {
         element
     }
@@ -1176,25 +1184,28 @@ enum Shown {
 
 pub fn bar_lead(state: &AppState) -> AnyElement {
     match header(state) {
-        Header::Channel { name, agents } => div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .min_w(px(0.))
-            .child(icon(Glyph::Channel, px(16.), theme::text_label()))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::text_muted())
-                    .child(agent_count(agents)),
-            )
-            .into_any_element(),
+        Header::Channel { name, group, faces } => {
+            let mut lead = div().flex().items_center().gap(px(8.)).min_w(px(0.));
+            if let Some(group) = group {
+                lead = lead
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(theme::text_label())
+                            .child(group),
+                    )
+                    .child(div().text_color(theme::text_muted()).child("/"));
+            }
+            lead.child(icon(Glyph::Channel, px(16.), theme::text_label()))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(face_stack(faces))
+                .into_any_element()
+        }
         Header::Direct { face, name, role } => div()
             .flex()
             .items_center()
@@ -1216,6 +1227,39 @@ pub fn bar_lead(state: &AppState) -> AnyElement {
             .into_any_element(),
     }
 }
+
+fn face_stack(faces: Vec<Face>) -> impl IntoElement {
+    let count = faces.len();
+    let mut stack = div()
+        .id("bar-agents")
+        .debug_selector(|| "bar-agents".to_string())
+        .flex()
+        .items_center()
+        .pl(px(10.));
+    for face in faces.into_iter().take(STACK) {
+        stack = stack.child(
+            div()
+                .flex_none()
+                .ml(px(-6.))
+                .rounded(px(8.))
+                .border_2()
+                .border_color(theme::window())
+                .child(avatar(face, AvatarSize::Stack)),
+        );
+    }
+    if count > STACK {
+        stack = stack.child(
+            div()
+                .pl(px(6.))
+                .text_size(px(12.))
+                .text_color(theme::text_label())
+                .child(format!("+{}", count - STACK)),
+        );
+    }
+    stack
+}
+
+const STACK: usize = 4;
 
 pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> {
     let opener = state.clone();
@@ -1261,20 +1305,19 @@ pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> 
 fn settings_chip(shown: Shown, on_settings: OnPulse) -> impl IntoElement {
     let chip = button("feed-channel-settings")
         .accessibility_label("Channel settings")
-        .w(px(30.))
-        .h(px(26.))
-        .rounded(px(8.))
-        .border_1()
+        .size(px(28.))
+        .rounded(px(7.))
         .on_click(move |_event, window, cx| on_settings(window, cx));
     match shown {
-        Shown::Open => chip
-            .border_color(theme::accent())
-            .bg(theme::accent_wash())
-            .child(icon(Glyph::More, px(15.), theme::accent())),
-        Shown::Closed => chip
-            .border_color(theme::border())
-            .hover(|style| style.bg(theme::sunken()))
-            .child(icon(Glyph::More, px(15.), theme::text_secondary())),
+        Shown::Open => {
+            chip.bg(theme::accent_wash())
+                .child(icon(Glyph::More, px(16.), theme::accent()))
+        }
+        Shown::Closed => chip.hover(|style| style.bg(theme::sunken())).child(icon(
+            Glyph::More,
+            px(16.),
+            theme::text_secondary(),
+        )),
     }
 }
 
@@ -2236,14 +2279,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_header_counts_the_wired_agents(cx: &mut TestAppContext) {
+    fn the_header_shows_the_wired_agents_and_the_group(cx: &mut TestAppContext) {
         let (_mock, state, _feed, cx) = feed(cx);
-        let Header::Channel { name, agents } = state.read_with(cx, |state, _cx| header(state))
+        let Header::Channel { name, group, faces } =
+            state.read_with(cx, |state, _cx| header(state))
         else {
             panic!("a surface draws a channel header");
         };
         assert_eq!(name.as_ref(), "General");
-        assert_eq!(agents, 2);
+        assert_eq!(group, None);
+        assert_eq!(faces.len(), 2);
+        state.update(cx, |state, cx| state.create_group("Daily".into(), cx));
+        cx.run_until_parked();
+        let daily = state.read_with(cx, |state, _cx| state.groups()[0].id);
+        let general = channel_named(&state, cx, "General");
+        state.update(cx, |state, cx| state.file_channel(general, Some(daily), cx));
+        cx.run_until_parked();
+        let Header::Channel {
+            name: _,
+            group,
+            faces: _,
+        } = state.read_with(cx, |state, _cx| header(state))
+        else {
+            panic!("a surface draws a channel header");
+        };
+        assert_eq!(group.as_ref().map(|group| group.as_ref()), Some("Daily"));
     }
 
     #[gpui::test]

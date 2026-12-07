@@ -108,3 +108,11 @@ pub fn agent_chip(index: usize) -> Hsla {
     let tones = [rgb(0x6b7663), rgb(0x76605b), rgb(0x5c6975), rgb(0x3e4954)];
     tones[index % tones.len()].into()
 }
+
+pub fn automation_wash() -> Hsla {
+    rgba(0x4ba36a1a).into()
+}
+
+pub fn automation_ink() -> Hsla {
+    rgb(0x3d7f54).into()
+}

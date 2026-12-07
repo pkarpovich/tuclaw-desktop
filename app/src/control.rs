@@ -86,6 +86,7 @@ pub fn segment(selector: &'static str, pressed: bool) -> Toggle {
 
 #[derive(Clone, Copy)]
 pub enum AvatarSize {
+    Stack,
     Row,
     Header,
     Account,
@@ -107,6 +108,7 @@ pub fn avatar(face: Face, size: AvatarSize) -> Avatar {
         picture,
     } = face;
     let (side, radius, text) = match size {
+        AvatarSize::Stack => (20., 6., 8.5),
         AvatarSize::Row => (24., 7., 9.5),
         AvatarSize::Header => (26., 8., 10.),
         AvatarSize::Account => (30., 9., 11.),

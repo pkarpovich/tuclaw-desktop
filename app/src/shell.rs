@@ -15,7 +15,6 @@ use crate::control::{self, button};
 use crate::feed::{self, Feed};
 use crate::icon::{Glyph, icon};
 use crate::inspector::{self, InspectorActions, InspectorInput, OnClose, OnFilter};
-use crate::link::Source;
 use crate::profile_panel::ProfilePanel;
 use crate::runlog::OnDisclose;
 use crate::settings_panel::{self, SettingsPanel};
@@ -361,29 +360,53 @@ impl Shell {
     fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.state.read(cx).sidebar();
         let lights_end = GUTTER + CONTENT_INSET + TRAFFIC_LIGHTS_WIDTH + TRAFFIC_LIGHTS_GAP;
-        let (lead, mut actions) = {
+        let (lead, actions) = {
             let state = self.state.read(cx);
             match state.view() {
-                View::Conversation => (feed::bar_lead(state), feed::bar_actions(&self.state, cx)),
+                View::Conversation => {
+                    let mut actions = feed::bar_actions(&self.state, cx);
+                    let at = actions.len().saturating_sub(1);
+                    actions.insert(at, search_button().into_any_element());
+                    (feed::bar_lead(state), actions)
+                }
                 View::Agents => (
                     heading("Agents", agents::summary(&state.people())),
-                    Vec::new(),
+                    vec![search_button().into_any_element()],
                 ),
                 View::Automations => (
                     heading("Automations", automations_view::summary(state)),
-                    Vec::new(),
+                    vec![search_button().into_any_element()],
                 ),
                 View::Channels => (
                     heading("Channels", channels_view::summary(state)),
-                    Vec::new(),
+                    vec![search_button().into_any_element()],
                 ),
             }
         };
+        let mut actions = actions;
         match self.state.read(cx).view() {
             View::Channels => actions.push(self.new_group_button(cx).into_any_element()),
             View::Conversation => {}
             View::Agents => {}
             View::Automations => {}
+        }
+        let mut status = div()
+            .id("link-status")
+            .debug_selector(|| "link-status".to_string())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .text_size(px(11.5))
+            .text_color(theme::text_muted())
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(link_tone(self.state.read(cx).link())),
+            );
+        if let Some(label) = link_label(self.state.read(cx)) {
+            status = status.child(label);
         }
         div()
             .flex()
@@ -417,41 +440,15 @@ impl Shell {
                     .pl(px(TITLE_INSET))
                     .child(lead),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .justify_center()
-                    .px(px(16.))
-                    .child(search_field()),
-            )
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(4.))
                     .children(actions)
-                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border()))
-                    .child(
-                        div()
-                            .id("link-status")
-                            .debug_selector(|| "link-status".to_string())
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.5))
-                            .text_color(theme::text_muted())
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(link_tone(self.state.read(cx).link())),
-                            )
-                            .child(link_label(self.state.read(cx))),
-                    ),
+                    .child(status),
             )
     }
 
@@ -574,19 +571,13 @@ fn link_tone(link: &Link) -> Hsla {
     }
 }
 
-fn link_label(state: &AppState) -> SharedString {
-    let source = match state.source() {
-        Source::Mock => "mock",
-        Source::Snapshot => "snapshot",
-        Source::Daemon(_) => "daemon",
-    };
-    let link = match state.link() {
-        Link::Connecting => "connecting".to_string(),
-        Link::Live => "live".to_string(),
-        Link::Reconnecting => "reconnecting".to_string(),
-        Link::Failed(reason) => format!("offline: {reason}"),
-    };
-    SharedString::from(format!("tuclaw · {source} · {link}"))
+fn link_label(state: &AppState) -> Option<SharedString> {
+    match state.link() {
+        Link::Live => None,
+        Link::Connecting => Some(SharedString::new_static("connecting")),
+        Link::Reconnecting => Some(SharedString::new_static("reconnecting")),
+        Link::Failed(reason) => Some(SharedString::from(format!("offline: {reason}"))),
+    }
 }
 
 fn card() -> Div {
@@ -626,34 +617,13 @@ fn heading(title: &'static str, detail: String) -> AnyElement {
         .into_any_element()
 }
 
-fn search_field() -> impl IntoElement {
-    div()
-        .id("bar-search")
-        .debug_selector(|| "bar-search".to_string())
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .w_full()
-        .max_w(px(320.))
-        .h(px(30.))
-        .px(px(11.))
-        .rounded(px(9.))
-        .bg(theme::sunken())
-        .cursor_pointer()
-        .child(icon(Glyph::Search, px(14.), theme::text_label()))
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(13.))
-                .text_color(theme::text_label())
-                .child("Search everything"),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme::text_muted())
-                .child("⌘K"),
-        )
+fn search_button() -> impl IntoElement {
+    button("bar-search")
+        .accessibility_label("Search everything ⌘K")
+        .size(px(28.))
+        .rounded(px(7.))
+        .hover(|style| style.bg(theme::sunken()))
+        .child(icon(Glyph::Search, px(15.), theme::text_secondary()))
 }
 
 #[cfg(test)]
@@ -774,6 +744,7 @@ mod tests {
         assert!(cx.debug_bounds("segment-channel").is_none());
         assert!(cx.debug_bounds("sidebar-search").is_none());
         assert!(cx.debug_bounds("bar-search").is_some());
+        assert!(cx.debug_bounds("bar-agents").is_some());
     }
 
     #[gpui::test]
@@ -803,11 +774,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_toolbar_names_the_source_and_the_link(cx: &mut TestAppContext) {
+    fn a_live_link_is_only_a_dot(cx: &mut TestAppContext) {
         let (state, cx) = shell(cx);
         assert!(cx.debug_bounds("link-status").is_some());
         let label = state.read_with(cx, |state, _cx| link_label(state));
-        assert_eq!(label.as_ref(), "tuclaw · mock · live");
+        assert_eq!(label, None);
     }
 
     #[gpui::test]
