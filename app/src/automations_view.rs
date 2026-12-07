@@ -173,15 +173,6 @@ impl Render for AutomationsView {
         let state = self.state.read(cx);
         let tasks = state.tasks().to_vec();
         let selected = state.selected_task().cloned();
-        let mut active = 0;
-        let mut paused = 0;
-        for task in &tasks {
-            match group_of(task.status) {
-                Group::Active => active += 1,
-                Group::Paused => paused += 1,
-                Group::Finished => {}
-            }
-        }
         let mut list = div()
             .id("automations-list")
             .debug_selector(|| "automations-list".to_string())
@@ -229,7 +220,6 @@ impl Render for AutomationsView {
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(header(active, paused))
             .child(list)
     }
 }
@@ -244,28 +234,17 @@ fn group_of(status: TaskStatus) -> Group {
     }
 }
 
-fn header(active: usize, paused: usize) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(20.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Automations"),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_muted())
-                .child(format!("{active} active · {paused} paused")),
-        )
+pub fn summary(state: &AppState) -> String {
+    let mut active = 0;
+    let mut paused = 0;
+    for task in state.tasks() {
+        match group_of(task.status) {
+            Group::Active => active += 1,
+            Group::Paused => paused += 1,
+            Group::Finished => {}
+        }
+    }
+    format!("{active} active · {paused} paused")
 }
 
 fn empty() -> Div {

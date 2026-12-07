@@ -562,45 +562,31 @@ impl AppState {
         .detach();
     }
 
-    pub fn move_channel(
+    pub fn place_channel(
         &mut self,
         channel: ChannelId,
-        direction: Direction,
+        group: Option<v3::GroupId>,
+        before: Option<ChannelId>,
         cx: &mut Context<Self>,
     ) {
         let surface = link::surface_id(channel);
-        let mut group = None;
-        for candidate in &self.surfaces {
-            if candidate.id == surface {
-                group = Some(candidate.group_id);
-            }
-        }
-        let Some(group) = group else {
+        let before = before.map(link::surface_id);
+        if before == Some(surface) {
             return;
-        };
+        }
         let mut siblings = Vec::new();
         for candidate in link::sidebar_order(&self.surfaces, &self.groups) {
-            if candidate.group_id == group {
+            if candidate.group_id == group && candidate.id != surface {
                 siblings.push(candidate.id);
             }
         }
-        let mut index = None;
-        for (position, candidate) in siblings.iter().enumerate() {
-            if *candidate == surface {
-                index = Some(position);
+        let mut index = siblings.len();
+        for (position, id) in siblings.iter().enumerate() {
+            if Some(*id) == before {
+                index = position;
             }
         }
-        let Some(index) = index else {
-            return;
-        };
-        let other = match direction {
-            Direction::Up => index.checked_sub(1),
-            Direction::Down => Some(index + 1).filter(|next| *next < siblings.len()),
-        };
-        let Some(other) = other else {
-            return;
-        };
-        siblings.swap(index, other);
+        siblings.insert(index, surface);
         let mut placements = Vec::new();
         for (position, id) in siblings.into_iter().enumerate() {
             placements.push(v3::Placement {
@@ -2697,15 +2683,6 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn active_segment(&self) -> Segment {
-        match self.view {
-            View::Agents => Segment::Agents,
-            View::Conversation => Segment::Channel,
-            View::Automations => Segment::Automations,
-            View::Channels => Segment::Channel,
-        }
-    }
-
     pub fn activate_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
         match segment {
             Segment::Agents => self.view = View::Agents,
@@ -4090,7 +4067,6 @@ mod tests {
         });
         state.read_with(cx, |state, _cx| {
             assert_eq!(state.view(), View::Conversation);
-            assert_eq!(state.active_segment(), Segment::Channel);
         });
     }
 

@@ -58,22 +58,6 @@ impl Render for AgentsView {
             }
         }
         let actions = card::actions(&self.state);
-        let total = cards.len();
-        let mut busy = 0;
-        for AgentCard {
-            agent: _,
-            name: _,
-            face: _,
-            role: _,
-            status,
-        } in &cards
-        {
-            match status {
-                Status::Busy(_) => busy += 1,
-                Status::Idle => {}
-                Status::Archived => {}
-            }
-        }
         let restorer = self.state.clone();
         let on_unarchive: OnUnarchive = Rc::new(move |agent, _window, cx| {
             restorer.update(cx, |state, cx| {
@@ -111,7 +95,6 @@ impl Render for AgentsView {
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(header(total, busy))
             .child(list)
     }
 }
@@ -153,28 +136,27 @@ pub fn agent_cards(people: &People) -> Vec<AgentCard> {
     cards
 }
 
-fn header(total: usize, busy: usize) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(14.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::BOLD)
-                .child("Agents"),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_label())
-                .child(format!("{total} connected · {busy} busy")),
-        )
+pub fn summary(people: &People) -> String {
+    let mut total = 0;
+    let mut busy = 0;
+    for AgentCard {
+        agent: _,
+        name: _,
+        face: _,
+        role: _,
+        status,
+    } in agent_cards(people)
+    {
+        match status {
+            Status::Busy(_) => {
+                total += 1;
+                busy += 1;
+            }
+            Status::Idle => total += 1,
+            Status::Archived => {}
+        }
+    }
+    format!("{total} connected · {busy} busy")
 }
 
 fn card_element(card: AgentCard, people: &People, actions: &CardActions) -> impl IntoElement {
@@ -503,15 +485,13 @@ mod tests {
             .debug_bounds("sidebar-agents")
             .expect("the agents row is drawn");
         cx.simulate_click(agents.center(), Modifiers::default());
-        state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Agents)
-        });
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Agents));
         let channel = cx
             .debug_bounds("sidebar-row-Smart Home")
             .expect("the Smart Home row is drawn");
         cx.simulate_click(channel.center(), Modifiers::default());
         state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Channel)
+            assert_eq!(state.view(), View::Conversation)
         });
     }
 }

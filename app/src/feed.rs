@@ -669,43 +669,6 @@ impl Render for Feed {
             }
             Focus::Taken => {}
         }
-        let header = header(self.state.read(cx));
-        let pulse = pulse(self.state.read(cx));
-        let opener = self.state.clone();
-        let on_pulse: OnPulse = Rc::new(move |_window, cx| {
-            opener.update(cx, |state, cx| {
-                if state.automations_open() {
-                    state.close_automations(cx);
-                } else {
-                    state.open_automations(cx);
-                }
-            });
-        });
-        let shown = match (
-            self.state.read(cx).settings(),
-            self.state.read(cx).selected(),
-        ) {
-            (
-                Some(Settings {
-                    target: Target::Channel(open),
-                    back: _,
-                }),
-                Some(selected),
-            ) if open == selected => Shown::Open,
-            (Some(_), _) => Shown::Closed,
-            (None, _) => Shown::Closed,
-        };
-        let toggler = self.state.clone();
-        let on_settings: OnPulse = Rc::new(move |_window, cx| {
-            toggler.update(cx, |state, cx| match shown {
-                Shown::Open => state.close_inspector(cx),
-                Shown::Closed => {
-                    if let Some(channel) = state.selected() {
-                        state.open_channel_settings(channel, cx);
-                    }
-                }
-            });
-        });
         div()
             .flex()
             .flex_col()
@@ -726,7 +689,6 @@ impl Render for Feed {
                 feed.composer
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
             }))
-            .child(header_element(header, pulse, on_pulse, shown, on_settings))
             .child(
                 div()
                     .relative()
@@ -1116,7 +1078,7 @@ fn placeholder(state: &AppState) -> SharedString {
     }
 }
 
-fn agent_count(agents: usize) -> String {
+pub fn agent_count(agents: usize) -> String {
     match agents {
         1 => "1 agent".to_string(),
         count => format!("{count} agents"),
@@ -1212,14 +1174,8 @@ enum Shown {
     Closed,
 }
 
-fn header_element(
-    header: Header,
-    pulse: Option<Pulse>,
-    on_pulse: OnPulse,
-    shown: Shown,
-    on_settings: OnPulse,
-) -> impl IntoElement {
-    let lead = match header {
+pub fn bar_lead(state: &AppState) -> AnyElement {
+    match header(state) {
         Header::Channel { name, agents } => div()
             .flex()
             .items_center()
@@ -1237,7 +1193,8 @@ fn header_element(
                     .text_size(px(12.5))
                     .text_color(theme::text_muted())
                     .child(agent_count(agents)),
-            ),
+            )
+            .into_any_element(),
         Header::Direct { face, name, role } => div()
             .flex()
             .items_center()
@@ -1255,21 +1212,50 @@ fn header_element(
                     .text_size(px(12.5))
                     .text_color(theme::text_muted())
                     .child(role),
-            ),
+            )
+            .into_any_element(),
+    }
+}
+
+pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> {
+    let opener = state.clone();
+    let on_pulse: OnPulse = Rc::new(move |_window, cx| {
+        opener.update(cx, |state, cx| {
+            if state.automations_open() {
+                state.close_automations(cx);
+            } else {
+                state.open_automations(cx);
+            }
+        });
+    });
+    let shown = match (state.read(cx).settings(), state.read(cx).selected()) {
+        (
+            Some(Settings {
+                target: Target::Channel(open),
+                back: _,
+            }),
+            Some(selected),
+        ) if open == selected => Shown::Open,
+        (Some(_), _) => Shown::Closed,
+        (None, _) => Shown::Closed,
     };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(20.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(lead)
-        .child(div().flex_1())
-        .children(pulse.map(|pulse| pulse_element(pulse, on_pulse)))
-        .child(settings_chip(shown, on_settings))
+    let toggler = state.clone();
+    let on_settings: OnPulse = Rc::new(move |_window, cx| {
+        toggler.update(cx, |state, cx| match shown {
+            Shown::Open => state.close_inspector(cx),
+            Shown::Closed => {
+                if let Some(channel) = state.selected() {
+                    state.open_channel_settings(channel, cx);
+                }
+            }
+        });
+    });
+    let mut actions = Vec::new();
+    if let Some(pulse) = pulse(state.read(cx)) {
+        actions.push(pulse_element(pulse, on_pulse).into_any_element());
+    }
+    actions.push(settings_chip(shown, on_settings).into_any_element());
+    actions
 }
 
 fn settings_chip(shown: Shown, on_settings: OnPulse) -> impl IntoElement {
@@ -1923,7 +1909,10 @@ mod tests {
 
     #[gpui::test]
     fn the_header_counts_the_automations_and_opens_their_panel(cx: &mut TestAppContext) {
-        let (mock, state, _feed, cx) = feed(cx);
+        let (mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_shell, cx) =
+            cx.add_window_view(move |window, cx| crate::shell::Shell::new(built, window, cx));
         let magnet = channel_named(&state, cx, "Magnet Feed");
         state.update(cx, |state, cx| state.select(magnet, cx));
         cx.run_until_parked();

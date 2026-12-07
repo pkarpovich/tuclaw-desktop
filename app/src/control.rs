@@ -21,6 +21,7 @@ pub fn button(selector: impl Into<SharedString>) -> Button {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Primary,
+    Solid,
     Outline,
 }
 
@@ -48,6 +49,10 @@ pub fn action(selector: impl Into<SharedString>, tone: Tone, size: Size) -> Butt
         Tone::Primary => action
             .bg(theme::accent())
             .text_color(theme::chip_text())
+            .font_weight(FontWeight::SEMIBOLD),
+        Tone::Solid => action
+            .bg(theme::text_primary())
+            .text_color(theme::card())
             .font_weight(FontWeight::SEMIBOLD),
         Tone::Outline => action
             .border_1()

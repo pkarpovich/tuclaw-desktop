@@ -415,15 +415,8 @@ impl ChannelPanel {
             .anchor(Anchor::TopRight)
             .offset(px(6.))
             .trigger(
-                button("channel-settings-add-trigger")
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(4.))
+                action("channel-settings-add-trigger", Tone::Solid, Size::Medium)
                     .rounded_full()
-                    .bg(theme::text_primary())
-                    .text_color(theme::card())
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(icon(Glyph::Add, px(11.), theme::card()))
                     .child("Add agent"),
             )
