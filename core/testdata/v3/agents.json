@@ -8,7 +8,8 @@
   "state": "idle",
   "live_run": null,
   "home_surface_id": 1,
-  "avatar_url": "/api/v3/agents/1/avatar?v=AQADbVsx"
+  "avatar_url": "/api/v3/agents/1/avatar?v=AQADbVsx",
+  "archived_at": null
 }, {
   "id": 3,
   "name": "Magnet Feed",
@@ -19,5 +20,18 @@
   "state": "running",
   "live_run": {"run_id": "0b9d2c4e-5a61-4f7e-8c3d-1e2f3a4b5c6d", "surface_id": 4},
   "home_surface_id": 4,
-  "avatar_url": null
+  "avatar_url": null,
+  "archived_at": null
+}, {
+  "id": 5,
+  "name": "Old Bot",
+  "ident": "old_bot",
+  "description": "",
+  "bot_username": null,
+  "model": null,
+  "state": "idle",
+  "live_run": null,
+  "home_surface_id": 6,
+  "avatar_url": null,
+  "archived_at": "2026-12-03T10:00:00Z"
 }]

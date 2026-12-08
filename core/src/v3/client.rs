@@ -8,10 +8,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::dto::{
-    Agent, AgentId, AgentPatch, AttachmentId, AvatarSet, AvatarUrl, Group, GroupId, GroupPatch,
-    ImageKind, Me, MePatch, MessageId, MessagesPage, NewGroup, Placement, Post, Posted, ReadAnswer,
-    ReplyPost, RunDetail, RunId, Seq, Surface, SurfaceId, SurfacePatch, Task, TaskId, TaskRun,
-    VoicePost, WiringChange,
+    Agent, AgentId, AgentPatch, AttachmentId, AvatarSet, AvatarUrl, FilePart, Group, GroupId,
+    GroupPatch, ImageKind, Me, MePatch, MessageId, MessagesPage, NewGroup, Placement, Post, Posted,
+    ReadAnswer, ReplyPost, RunDetail, RunId, Seq, Surface, SurfaceId, SurfacePatch, Task, TaskId,
+    TaskRun, VoicePost, WiringChange,
 };
 use super::http::{ClientToken, HttpTransport};
 use super::mock::MockTransport;
@@ -130,6 +130,30 @@ impl Client {
             Ok(encoded) => self
                 .transport
                 .post(&format!("/messages/{message}/reply"), Some(encoded)),
+            Err(error) => ready(Err(ApiError::Decode(error.to_string()))).boxed(),
+        };
+        async move { body(request.await?) }
+    }
+
+    /// Posts a message with 1 to 10 files as `multipart/form-data` (v3.19); `text` may be empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Invalid`] for a request the daemon refuses (an empty file, too many
+    /// files, nothing to post) and [`ApiError::Refused`] with `too_large` for a file over 20 MiB.
+    pub fn post_files(
+        &self,
+        surface: SurfaceId,
+        post: &Post,
+        files: Vec<FilePart>,
+    ) -> impl Future<Output = Result<Posted, ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let request = match serde_json::to_value(post) {
+            Ok(message) => self.transport.send(Request {
+                method: Method::Post,
+                path: format!("/surfaces/{surface}/messages"),
+                body: Body::Files { message, files },
+            }),
             Err(error) => ready(Err(ApiError::Decode(error.to_string()))).boxed(),
         };
         async move { body(request.await?) }

@@ -3,19 +3,22 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, FollowMode, FontWeight, IntoElement, ListAlignment,
-    ListOffset, ListScrollEvent, ListState, Pixels, Render, SharedString, Subscription, Task,
-    Window, canvas, div, list, prelude::*, px,
+    AnyElement, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode, FontWeight,
+    IntoElement, ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render,
+    SharedString, Subscription, Task, Window, canvas, div, list, prelude::*, px,
 };
 use time::OffsetDateTime;
 use tuclaw_core::grouping::day_title;
 use tuclaw_core::model::{Agent, AgentId, Channel, ChannelKind, Message, MessageId, Weight};
 use tuclaw_core::v3;
 
+use crate::agent_settings::{Settings, Target};
 use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trigger_tag};
 use crate::card;
+use crate::chain::{self, Fold as ChainFold};
 use crate::composer::Composer;
-use crate::control::{AvatarSize, Face, avatar};
+use crate::control::{AvatarSize, Face, avatar, button};
+use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
 use crate::local;
@@ -24,12 +27,15 @@ use crate::message::{
 };
 use crate::people::People;
 use crate::plain;
-use crate::runlog::{self, OnDisclose};
+use crate::runlog::{self, Disclosure, OnDisclose};
+use crate::settings_panel::face_of;
 use crate::state::{AppState, History, StateEvent};
 
 const PREFETCH: usize = 3;
 const QUIET_GAP: time::Duration = time::Duration::hours(1);
-const SEEN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const SEEN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
+const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const QUOTE_LIMIT: usize = 80;
 use crate::theme;
 
@@ -42,7 +48,10 @@ pub struct Feed {
     _observation: Subscription,
     _events: Subscription,
     _activation: Subscription,
-    _seen: Option<Task<()>>,
+    _watch: Task<()>,
+    watched: HashMap<MessageId, std::time::Instant>,
+    _tick: Task<()>,
+    dropping: Option<Vec<String>>,
     painted: Painted,
 }
 
@@ -71,7 +80,8 @@ enum Resync {
 enum Header {
     Channel {
         name: SharedString,
-        agents: usize,
+        group: Option<SharedString>,
+        faces: Vec<(AgentId, Face)>,
     },
     Direct {
         face: Face,
@@ -90,12 +100,13 @@ impl Feed {
                 StateEvent::SelectionChanged => {
                     feed.resync(Resync::Reset, cx);
                     feed.refresh_placeholder(window, cx);
+                    feed.focus = Focus::Requested;
+                    cx.notify();
                 }
                 StateEvent::MessagesLoaded => {
                     feed.resync(Resync::Reset, cx);
-                    feed.list.scroll_to_end();
+                    feed.open_at_unread(cx);
                     feed.read_to_newest(cx);
-                    feed.schedule_seen(cx);
                 }
                 StateEvent::MessageAppended => {
                     let follow = {
@@ -111,7 +122,6 @@ impl Feed {
                         feed.list.scroll_to_end();
                         feed.read_to_newest(cx);
                     }
-                    feed.schedule_seen(cx);
                 }
                 StateEvent::RunsChanged => feed.resync(Resync::Runs, cx),
                 StateEvent::FoldToggled => {
@@ -141,15 +151,23 @@ impl Feed {
                     feed.list.remeasure();
                     cx.notify();
                 }
+                StateEvent::ChainsChanged => {
+                    feed.list.remeasure();
+                    cx.notify();
+                }
+                StateEvent::FilesFailed(returned) => {
+                    let returned = returned.clone();
+                    feed.composer.update(cx, |composer, cx| {
+                        composer.restore_files(returned, window, cx)
+                    });
+                }
             },
         );
         let watcher = state.clone();
         let activation = cx.observe_window_activation(window, move |feed, window, cx| {
             let active = window.is_window_active();
             watcher.update(cx, |state, cx| state.set_window_active(active, cx));
-            if active {
-                feed.schedule_seen(cx);
-            }
+            feed.watched.clear();
         });
         let items = items(state.read(cx), local::now());
         let list = ListState::new(items.len(), ListAlignment::Bottom, px(320.));
@@ -187,6 +205,26 @@ impl Feed {
             .with_state(state.clone(), cx)
         });
         state.update(cx, |state, cx| state.read_to_newest(cx));
+        let watch = cx.spawn(async move |feed, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_TICK).await;
+                let Ok(()) = feed.update(cx, |feed, cx| feed.watch(cx)) else {
+                    return;
+                };
+            }
+        });
+        let tick = cx.spawn(async move |feed, cx| {
+            loop {
+                cx.background_executor().timer(CHAIN_TICK).await;
+                let Ok(()) = feed.update(cx, |feed, cx| {
+                    if feed.state.read(cx).has_open_chain() {
+                        cx.notify();
+                    }
+                }) else {
+                    return;
+                };
+            }
+        });
         Feed {
             state,
             list,
@@ -196,7 +234,10 @@ impl Feed {
             _observation: observation,
             _events: events,
             _activation: activation,
-            _seen: None,
+            _watch: watch,
+            watched: HashMap::new(),
+            _tick: tick,
+            dropping: None,
             painted: Rc::new(RefCell::new(HashMap::new())),
         }
     }
@@ -220,19 +261,51 @@ impl Feed {
         if following && !was {
             self.read_to_newest(cx);
         }
-        self.schedule_seen(cx);
         cx.notify();
     }
 
-    fn schedule_seen(&mut self, cx: &mut Context<Self>) {
-        self._seen = Some(cx.spawn(async move |feed, cx| {
-            cx.background_executor().timer(SEEN_AFTER).await;
-            feed.update(cx, |feed, cx| feed.mark_visible_seen(cx)).ok();
-        }));
+    fn open_at_unread(&mut self, cx: &mut Context<Self>) {
+        let mut divider = None;
+        for (index, item) in self.items.iter().enumerate() {
+            if let Item::Unread(_) = item {
+                divider = Some(index);
+                break;
+            }
+        }
+        let Some(divider) = divider else {
+            self.list.scroll_to_end();
+            return;
+        };
+        self.list.scroll_to(ListOffset {
+            item_ix: divider,
+            offset_in_item: px(0.),
+        });
+        self.state
+            .update(cx, |state, _cx| state.set_following(false));
     }
 
-    fn mark_visible_seen(&mut self, cx: &mut Context<Self>) {
+    fn end_in_view(&self) -> bool {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return false;
+        };
+        let Some(bounds) = self.list.bounds_for_item(last) else {
+            return false;
+        };
+        bounds.bottom() <= self.list.viewport_bounds().bottom() + px(1.)
+    }
+
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        if !self.state.read(cx).following() && self.end_in_view() {
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.scrolled(true, cx);
+        }
+        if !self.state.read(cx).attentive() {
+            self.watched.clear();
+            return;
+        }
+        let now = cx.background_executor().now();
         let viewport = self.list.viewport_bounds();
+        let mut watched = HashMap::new();
         let mut seen = Vec::new();
         {
             let state = self.state.read(cx);
@@ -246,11 +319,18 @@ impl Feed {
                 let Some(bounds) = self.painted.borrow().get(&message.id).copied() else {
                     continue;
                 };
-                if on_screen(bounds, viewport) {
+                if !end_on_screen(bounds, viewport) {
+                    continue;
+                }
+                let since = self.watched.get(&message.id).copied().unwrap_or(now);
+                if now.saturating_duration_since(since) >= SEEN_AFTER {
                     seen.push(message.id);
+                } else {
+                    watched.insert(message.id, since);
                 }
             }
         }
+        self.watched = watched;
         self.state.update(cx, |state, cx| state.mark_seen(seen, cx));
     }
 
@@ -441,6 +521,10 @@ impl Feed {
             on_jump,
             card: card::actions(&self.state),
         };
+        let file_opener = self.state.clone();
+        let on_open: OnOpen = Rc::new(move |attached, _window, cx| {
+            file_opener.update(cx, |state, cx| state.open_file(attached, cx));
+        });
         let stopper = self.state.clone();
         let on_stop: OnStop = Rc::new(move |run, _window, cx| {
             stopper.update(cx, |state, cx| state.interrupt(run, cx));
@@ -487,7 +571,37 @@ impl Feed {
                         }
                         None => None,
                     };
+                    let chain = state.chain_under(message.id).map(|chain| {
+                        let fold = if state.is_open(Disclosure::Chain(chain.key), false) {
+                            ChainFold::Open
+                        } else {
+                            ChainFold::Closed
+                        };
+                        chain::render(
+                            &chain,
+                            fold,
+                            &state.people(),
+                            local::now(),
+                            actions.on_disclose.clone(),
+                        )
+                        .into_any_element()
+                    });
+                    let files = if message.attachments.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            files::block(
+                                message.id,
+                                &message.attachments,
+                                state.files(),
+                                on_open.clone(),
+                            )
+                            .into_any_element(),
+                        )
+                    };
                     let look = Look {
+                        files,
+                        chain,
                         stripe: stripe_of(state, message),
                         quote: quote_of(state, message),
                         fold,
@@ -546,6 +660,9 @@ impl Feed {
 
 impl Render for Feed {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.dropping = None;
+        }
         match self.focus {
             Focus::Requested => {
                 let focus = self.composer.read(cx).focus_handle(cx);
@@ -554,24 +671,26 @@ impl Render for Feed {
             }
             Focus::Taken => {}
         }
-        let header = header(self.state.read(cx));
-        let pulse = pulse(self.state.read(cx));
-        let opener = self.state.clone();
-        let on_pulse: OnPulse = Rc::new(move |_window, cx| {
-            opener.update(cx, |state, cx| {
-                if state.automations_open() {
-                    state.close_automations(cx);
-                } else {
-                    state.open_automations(cx);
-                }
-            });
-        });
         div()
             .flex()
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(header_element(header, pulse, on_pulse))
+            .on_drag_move(
+                cx.listener(|feed, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    let names = files::drop_names(event.drag(cx).paths());
+                    if feed.dropping.as_ref() != Some(&names) {
+                        feed.dropping = Some(names);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|feed, paths: &ExternalPaths, _window, cx| {
+                feed.dropping = None;
+                let paths = paths.paths().to_vec();
+                feed.composer
+                    .update(cx, |composer, cx| composer.add_paths(paths, cx));
+            }))
             .child(
                 div()
                     .relative()
@@ -580,7 +699,8 @@ impl Render for Feed {
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.body(cx))
-                    .children(self.pill(cx)),
+                    .children(self.pill(cx))
+                    .children(self.dropping.as_deref().map(files::drop_overlay)),
             )
             .child(self.composer.clone())
     }
@@ -702,12 +822,8 @@ fn fold_quiet(entries: Vec<Entry>, now: OffsetDateTime) -> Vec<(OffsetDateTime, 
     timeline
 }
 
-fn on_screen(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -> bool {
-    let inside = bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom();
-    let covers = bounds.size.height >= viewport.size.height
-        && bounds.top() < viewport.bottom()
-        && bounds.bottom() > viewport.top();
-    inside || covers
+fn end_on_screen(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -> bool {
+    bounds.bottom() > viewport.top() && bounds.bottom() <= viewport.bottom()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -884,7 +1000,8 @@ fn header(state: &AppState) -> Header {
     let Some(selected) = state.selected() else {
         return Header::Channel {
             name: SharedString::new_static(""),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     let mut found = None;
@@ -897,7 +1014,7 @@ fn header(state: &AppState) -> Header {
     let Some(Channel {
         id: _,
         name,
-        group: _,
+        group,
         kind,
         unread: _,
         replies: _,
@@ -907,14 +1024,23 @@ fn header(state: &AppState) -> Header {
     else {
         return Header::Channel {
             name: SharedString::new_static(""),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     match kind {
-        ChannelKind::Channel => Header::Channel {
-            name: SharedString::from(name.clone()),
-            agents: state.wired_agents(selected),
-        },
+        ChannelKind::Channel => {
+            let people = state.people();
+            let mut faces = Vec::new();
+            for agent in state.wired_ids(selected) {
+                faces.push((agent, face_of(&people, agent)));
+            }
+            Header::Channel {
+                name: SharedString::from(name.clone()),
+                group: group.clone().map(SharedString::from),
+                faces,
+            }
+        }
         ChannelKind::Direct(agent) => direct_header(&state.people(), *agent, name),
     }
 }
@@ -939,7 +1065,8 @@ fn direct_header(people: &People, agent: AgentId, channel: &str) -> Header {
     else {
         return Header::Channel {
             name: SharedString::from(channel.to_string()),
-            agents: 0,
+            group: None,
+            faces: Vec::new(),
         };
     };
     Header::Direct {
@@ -955,7 +1082,11 @@ fn direct_header(people: &People, agent: AgentId, channel: &str) -> Header {
 
 fn placeholder(state: &AppState) -> SharedString {
     match header(state) {
-        Header::Channel { name, agents: _ } => SharedString::from(format!("Message #{name}")),
+        Header::Channel {
+            name,
+            group: _,
+            faces: _,
+        } => SharedString::from(format!("Message #{name}")),
         Header::Direct {
             face: _,
             name,
@@ -964,7 +1095,7 @@ fn placeholder(state: &AppState) -> SharedString {
     }
 }
 
-fn agent_count(agents: usize) -> String {
+pub fn agent_count(agents: usize) -> String {
     match agents {
         1 => "1 agent".to_string(),
         count => format!("{count} agents"),
@@ -1015,66 +1146,77 @@ fn pulse_text(pulse: &Pulse) -> String {
 }
 
 fn pulse_element(pulse: Pulse, on_pulse: OnPulse) -> impl IntoElement {
-    let dot = if pulse.failed > 0 {
-        theme::accent()
+    let (wash, ink) = if pulse.failed > 0 {
+        (theme::accent_soft(), theme::accent())
     } else {
-        theme::status_idle()
+        (theme::automation_wash(), theme::automation_ink())
     };
-    let element = crate::control::button("feed-automations")
-        .accessibility_label("Automations of this channel")
-        .gap(px(6.))
-        .px(px(10.))
+    let label = if pulse.failed > 0 {
+        format!("{} · {} failed", pulse.automations, pulse.failed)
+    } else {
+        pulse.automations.to_string()
+    };
+    let element = button("feed-automations")
+        .accessibility_label(SharedString::from(pulse_text(&pulse)))
+        .gap(px(5.))
         .h(px(26.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::border())
+        .px(px(9.))
+        .rounded_full()
+        .bg(wash)
         .text_size(px(12.))
-        .text_color(theme::text_secondary())
-        .hover(|style| style.bg(theme::sunken()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
         .on_click(move |_event, window, cx| on_pulse(window, cx))
-        .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
-        .child(SharedString::from(pulse_text(&pulse)));
-    let element = if pulse.failed > 0 {
-        element.child(
-            div()
-                .px(px(6.))
-                .rounded(px(5.))
-                .bg(theme::accent())
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::chip_text())
-                .child(SharedString::from(format!("{} failed", pulse.failed))),
-        )
-    } else {
-        element
-    };
+        .child(icon(Glyph::Automation, px(13.), ink))
+        .child(SharedString::from(label));
     if pulse.open {
-        element.bg(theme::selection())
+        element.border_1().border_color(ink)
     } else {
         element
     }
 }
 
-fn header_element(header: Header, pulse: Option<Pulse>, on_pulse: OnPulse) -> impl IntoElement {
-    let lead = match header {
-        Header::Channel { name, agents } => div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .min_w(px(0.))
-            .child(icon(Glyph::Channel, px(16.), theme::text_label()))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Open,
+    Closed,
+}
+
+pub fn bar_lead(entity: &Entity<AppState>, cx: &gpui::App) -> AnyElement {
+    let state = entity.read(cx);
+    match header(state) {
+        Header::Channel { name, group, faces } => {
+            let mut lead = div().flex().items_center().gap(px(2.)).min_w(px(0.));
+            if let Some(group) = group {
+                let opener = entity.clone();
+                lead = lead
+                    .child(
+                        crumb("bar-group")
+                            .text_size(px(13.5))
+                            .text_color(theme::text_label())
+                            .on_click(move |_event, _window, cx| {
+                                opener.update(cx, |state, cx| state.open_channels(cx));
+                            })
+                            .child(group),
+                    )
+                    .child(div().px(px(2.)).text_color(theme::text_muted()).child("/"));
+            }
+            let (_shown, on_settings) = settings_toggle(entity, cx);
+            lead.child(
+                crumb("bar-channel")
+                    .gap(px(8.))
+                    .on_click(move |_event, window, cx| on_settings(window, cx))
+                    .child(icon(Glyph::Channel, px(16.), theme::text_label()))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    ),
             )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::text_muted())
-                    .child(agent_count(agents)),
-            ),
+            .child(face_stack(faces, &state.people(), &card::actions(entity)))
+            .into_any_element()
+        }
         Header::Direct { face, name, role } => div()
             .flex()
             .items_center()
@@ -1092,34 +1234,129 @@ fn header_element(header: Header, pulse: Option<Pulse>, on_pulse: OnPulse) -> im
                     .text_size(px(12.5))
                     .text_color(theme::text_muted())
                     .child(role),
-            ),
-    };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(20.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(lead)
-        .child(div().flex_1())
-        .children(pulse.map(|pulse| pulse_element(pulse, on_pulse)))
-        .child(chip().child(icon(Glyph::More, px(15.), theme::text_secondary())))
+            )
+            .into_any_element(),
+    }
 }
 
-fn chip() -> Div {
-    div()
+fn crumb(selector: &'static str) -> gpui_kit::base::Button {
+    button(selector)
         .flex()
-        .flex_none()
         .items_center()
-        .justify_center()
-        .w(px(30.))
-        .h(px(26.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::border())
+        .h(px(28.))
+        .px(px(6.))
+        .rounded(px(7.))
+        .hover(|style| style.bg(theme::sunken()))
+}
+
+fn face_stack(
+    faces: Vec<(AgentId, Face)>,
+    people: &People,
+    actions: &card::CardActions,
+) -> impl IntoElement {
+    let count = faces.len();
+    let mut stack = div()
+        .id("bar-agents")
+        .debug_selector(|| "bar-agents".to_string())
+        .flex()
+        .items_center()
+        .pl(px(14.));
+    for (agent, face) in faces.into_iter().take(STACK) {
+        let AgentId(raw) = agent;
+        let ring = div()
+            .id(SharedString::from(format!("bar-agent-{raw}-face")))
+            .relative()
+            .flex_none()
+            .rounded(px(8.))
+            .border_2()
+            .border_color(theme::window())
+            .hover(|style| style.top(px(-2.)).border_color(theme::accent()))
+            .child(avatar(face, AvatarSize::Stack));
+        stack = stack.child(div().flex_none().ml(px(-6.)).child(card::with_card(
+            format!("bar-agent-{raw}"),
+            agent,
+            ring,
+            people,
+            actions,
+        )));
+    }
+    if count > STACK {
+        stack = stack.child(
+            div()
+                .pl(px(6.))
+                .text_size(px(12.))
+                .text_color(theme::text_label())
+                .child(format!("+{}", count - STACK)),
+        );
+    }
+    stack
+}
+
+const STACK: usize = 4;
+
+fn settings_toggle(state: &Entity<AppState>, cx: &gpui::App) -> (Shown, OnPulse) {
+    let shown = match (state.read(cx).settings(), state.read(cx).selected()) {
+        (
+            Some(Settings {
+                target: Target::Channel(open),
+                back: _,
+            }),
+            Some(selected),
+        ) if open == selected => Shown::Open,
+        (Some(_), _) => Shown::Closed,
+        (None, _) => Shown::Closed,
+    };
+    let toggler = state.clone();
+    let on_settings: OnPulse = Rc::new(move |_window, cx| {
+        toggler.update(cx, |state, cx| match shown {
+            Shown::Open => state.close_inspector(cx),
+            Shown::Closed => {
+                if let Some(channel) = state.selected() {
+                    state.open_channel_settings(channel, cx);
+                }
+            }
+        });
+    });
+    (shown, on_settings)
+}
+
+pub fn bar_actions(state: &Entity<AppState>, cx: &gpui::App) -> Vec<AnyElement> {
+    let opener = state.clone();
+    let on_pulse: OnPulse = Rc::new(move |_window, cx| {
+        opener.update(cx, |state, cx| {
+            if state.automations_open() {
+                state.close_automations(cx);
+            } else {
+                state.open_automations(cx);
+            }
+        });
+    });
+    let (shown, on_settings) = settings_toggle(state, cx);
+    let mut actions = Vec::new();
+    if let Some(pulse) = pulse(state.read(cx)) {
+        actions.push(pulse_element(pulse, on_pulse).into_any_element());
+    }
+    actions.push(settings_chip(shown, on_settings).into_any_element());
+    actions
+}
+
+fn settings_chip(shown: Shown, on_settings: OnPulse) -> impl IntoElement {
+    let chip = button("feed-channel-settings")
+        .accessibility_label("Channel settings")
+        .size(px(28.))
+        .rounded(px(7.))
+        .on_click(move |_event, window, cx| on_settings(window, cx));
+    match shown {
+        Shown::Open => {
+            chip.bg(theme::accent_wash())
+                .child(icon(Glyph::More, px(16.), theme::accent()))
+        }
+        Shown::Closed => chip.hover(|style| style.bg(theme::sunken())).child(icon(
+            Glyph::More,
+            px(16.),
+            theme::text_secondary(),
+        )),
+    }
 }
 
 fn day_separator(title: SharedString) -> impl IntoElement {
@@ -1195,7 +1432,7 @@ fn empty_state() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use tuclaw_core::model::{AgentId, Author, Span};
+    use tuclaw_core::model::{AgentId, Author, ChannelId, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
     use tuclaw_core::v3::RunState;
@@ -1203,8 +1440,11 @@ mod tests {
     use super::{Feed, Header, Item, header};
     use crate::live::RunView;
     use crate::runlog::{Row, StepStatus};
-    use crate::state::{AppState, Recording};
-    use crate::testing::{FakeRecorder, channel_named, loaded, play};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::state::{AppState, Recording, StateEvent};
+    use crate::testing::{FakeIdle, FakeRecorder, channel_named, kitchen_chain, loaded, play};
 
     fn feed(
         cx: &mut TestAppContext,
@@ -1221,6 +1461,23 @@ mod tests {
     }
 
     const TURTLE: &[u8] = include_bytes!("../../core/testdata/v3/media/avatar_agent.png");
+
+    #[gpui::test]
+    fn choosing_a_channel_puts_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = feed(cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        let composer_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let focus = feed.read(cx).composer.read(cx).focus_handle(cx);
+                focus.is_focused(window)
+            })
+        };
+        assert!(!composer_focused(cx));
+        state.update(cx, |state, cx| state.select(ChannelId(2), cx));
+        cx.run_until_parked();
+        assert!(composer_focused(cx), "the caret follows the chosen channel");
+    }
 
     fn posted_by_jarvis(
         mock: &MockTransport,
@@ -1733,7 +1990,10 @@ mod tests {
 
     #[gpui::test]
     fn the_header_counts_the_automations_and_opens_their_panel(cx: &mut TestAppContext) {
-        let (mock, state, _feed, cx) = feed(cx);
+        let (mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_shell, cx) =
+            cx.add_window_view(move |window, cx| crate::shell::Shell::new(built, window, cx));
         let magnet = channel_named(&state, cx, "Magnet Feed");
         state.update(cx, |state, cx| state.select(magnet, cx));
         cx.run_until_parked();
@@ -1844,8 +2104,79 @@ mod tests {
         );
     }
 
+    fn served_unread(mock: &MockTransport) -> u32 {
+        let client = tuclaw_core::v3::Client::mock(mock);
+        let surfaces = futures::executor::block_on(client.surfaces()).expect("surfaces");
+        let general = surfaces
+            .iter()
+            .find(|surface| surface.name == "General")
+            .expect("General exists");
+        general.unread
+    }
+
+    fn alerts(
+        state: &Entity<AppState>,
+        cx: &mut VisualTestContext,
+    ) -> (Rc<RefCell<usize>>, gpui::Subscription) {
+        let count = Rc::new(RefCell::new(0));
+        let seen = count.clone();
+        let subscription = cx.update(|_window, cx| {
+            cx.subscribe(state, move |_state, event: &StateEvent, _cx| {
+                if let StateEvent::Alert(_) = event {
+                    *seen.borrow_mut() += 1;
+                }
+            })
+        });
+        (count, subscription)
+    }
+
     #[gpui::test]
-    fn seeing_the_newest_reply_reads_the_older_ones_too(cx: &mut TestAppContext) {
+    fn a_reply_arriving_while_you_look_is_read_only_after_a_moment_on_screen(
+        cx: &mut TestAppContext,
+    ) {
+        let (mock, state, _feed, cx) = feed(cx);
+        cx.update(|window, _cx| window.activate_window());
+        cx.run_until_parked();
+        let (alerts, _subscription) = alerts(&state, cx);
+        posted_by_jarvis(&mock, &state, cx, "Here is the forecast.");
+        assert_eq!(served_unread(&mock), 1, "not read on arrival");
+        assert_eq!(*alerts.borrow(), 0, "you are looking at it");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 1, "not read after a glance");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 0, "read once its end was on screen");
+    }
+
+    #[gpui::test]
+    fn an_idle_mac_reads_nothing_and_alerts(cx: &mut TestAppContext) {
+        let (mock, state, _feed, cx) = feed(cx);
+        cx.update(|window, _cx| window.activate_window());
+        cx.run_until_parked();
+        let idle = FakeIdle::default();
+        idle.0.set(std::time::Duration::from_secs(120));
+        state.update(cx, |state, _cx| state.set_idle(Box::new(idle.clone())));
+        let (alerts, _subscription) = alerts(&state, cx);
+        posted_by_jarvis(&mock, &state, cx, "Done while you were away.");
+        assert_eq!(*alerts.borrow(), 1, "nobody is looking, so it alerts");
+        assert_eq!(unread_of(&state, cx, "General"), 1);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 1, "an idle Mac reads nothing");
+        idle.0.set(std::time::Duration::ZERO);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 0, "back at the Mac, it is read");
+        assert_eq!(unread_of(&state, cx, "General"), 0);
+    }
+
+    #[gpui::test]
+    fn seeing_the_newest_reply_leaves_an_unseen_older_one_unread(cx: &mut TestAppContext) {
         let (mock, state, _feed, cx) = feed(cx);
         state.update(cx, |state, cx| state.set_window_active(false, cx));
         let first = posted_by_jarvis(&mock, &state, cx, "First, above the view.");
@@ -1857,7 +2188,16 @@ mod tests {
         });
         cx.run_until_parked();
         let stripe: &'static str = Box::leak(format!("message-{first}-stripe").into_boxed_str());
-        assert!(cx.debug_bounds(stripe).is_none());
+        assert!(
+            cx.debug_bounds(stripe).is_some(),
+            "the older one is still new"
+        );
+        assert_eq!(served_unread(&mock), 2, "the cursor stays before it");
+        state.update(cx, |state, cx| {
+            state.mark_seen(vec![tuclaw_core::model::MessageId(first)], cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 0);
         assert_eq!(unread_of(&state, cx, "General"), 0);
     }
 
@@ -1883,7 +2223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_counts_as_seen_when_it_fits_or_fills_the_view() {
+    fn a_message_counts_as_seen_when_its_end_is_on_screen() {
         let view = gpui::Bounds::new(
             gpui::point(gpui::px(0.), gpui::px(100.)),
             gpui::size(gpui::px(800.), gpui::px(500.)),
@@ -1894,15 +2234,23 @@ mod tests {
                 gpui::size(gpui::px(800.), gpui::px(height)),
             )
         };
-        assert!(super::on_screen(at(150., 80.), view));
+        assert!(super::end_on_screen(at(150., 80.), view));
         assert!(
-            !super::on_screen(at(560., 80.), view),
-            "cut by the bottom edge"
+            !super::end_on_screen(at(560., 80.), view),
+            "its end is cut by the bottom edge"
         );
-        assert!(!super::on_screen(at(600., 80.), view), "below the view");
+        assert!(!super::end_on_screen(at(600., 80.), view), "below the view");
         assert!(
-            super::on_screen(at(50., 900.), view),
-            "taller than the view and filling it"
+            !super::end_on_screen(at(50., 900.), view),
+            "a tall message whose end is still below"
+        );
+        assert!(
+            super::end_on_screen(at(-300., 900.), view),
+            "a tall message scrolled to its end"
+        );
+        assert!(
+            super::end_on_screen(at(40., 120.), view),
+            "its top scrolled out, its end in view"
         );
     }
 
@@ -1969,14 +2317,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_header_counts_the_wired_agents(cx: &mut TestAppContext) {
+    fn the_header_shows_the_wired_agents_and_the_group(cx: &mut TestAppContext) {
         let (_mock, state, _feed, cx) = feed(cx);
-        let Header::Channel { name, agents } = state.read_with(cx, |state, _cx| header(state))
+        let Header::Channel { name, group, faces } =
+            state.read_with(cx, |state, _cx| header(state))
         else {
             panic!("a surface draws a channel header");
         };
         assert_eq!(name.as_ref(), "General");
-        assert_eq!(agents, 2);
+        assert_eq!(group, None);
+        assert_eq!(faces.len(), 2);
+        state.update(cx, |state, cx| state.create_group("Daily".into(), cx));
+        cx.run_until_parked();
+        let daily = state.read_with(cx, |state, _cx| state.groups()[0].id);
+        let general = channel_named(&state, cx, "General");
+        state.update(cx, |state, cx| state.file_channel(general, Some(daily), cx));
+        cx.run_until_parked();
+        let Header::Channel {
+            name: _,
+            group,
+            faces: _,
+        } = state.read_with(cx, |state, _cx| header(state))
+        else {
+            panic!("a surface draws a channel header");
+        };
+        assert_eq!(group.as_ref().map(|group| group.as_ref()), Some("Daily"));
     }
 
     #[gpui::test]
@@ -2174,6 +2539,164 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_open_chain_is_a_line_under_its_message_that_opens_into_its_steps(
+        cx: &mut TestAppContext,
+    ) {
+        let (mock, state, _feed, cx) = feed(cx);
+        let anchor = state.read_with(cx, |state, _cx| {
+            state.messages().last().expect("the page has messages").id
+        });
+        mock.update_chain(kitchen_chain(anchor));
+        cx.run_until_parked();
+        let line = cx
+            .debug_bounds("chain-429")
+            .expect("the chain line is drawn");
+        let MessageId(raw) = anchor;
+        let message: &'static str = format!("message-{raw}").leak();
+        let row = cx.debug_bounds(message).expect("its message is drawn");
+        assert!(
+            row.contains(&line.center()),
+            "the line sits in its message's row"
+        );
+        assert!(cx.debug_bounds("chain-429-step-430").is_none());
+        cx.simulate_click(line.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        for step in [
+            "chain-429-step-429",
+            "chain-429-step-430",
+            "chain-429-step-432",
+        ] {
+            assert!(cx.debug_bounds(step).is_some(), "{step} is listed");
+        }
+        let root = cx
+            .debug_bounds("chain-429-step-429")
+            .expect("the first step");
+        let nested = cx
+            .debug_bounds("chain-429-step-430")
+            .expect("a step under it");
+        assert!(
+            nested.left() > root.left(),
+            "steps under the first are indented"
+        );
+        let mut done = kitchen_chain(anchor);
+        done.state = tuclaw_core::v3::ChainState::Closed;
+        mock.update_chain(done);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("chain-429").is_none(),
+            "a closed chain leaves nothing"
+        );
+    }
+
+    #[gpui::test]
+    fn a_dropped_file_goes_out_alone_and_shows_under_its_message(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        let directory = std::env::temp_dir().join(format!("tuclaw-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let notes = directory.join("notes.txt");
+        std::fs::write(&notes, b"first line").unwrap();
+        feed.update(cx, |feed, cx| {
+            feed.composer
+                .update(cx, |composer, cx| composer.add_paths(vec![notes], cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "the file is a chip"
+        );
+        let send = cx
+            .debug_bounds("composer-send-feed")
+            .expect("the send button");
+        cx.simulate_click(send.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(
+            cx.debug_bounds("composer-file-0").is_none(),
+            "the chips are cleared"
+        );
+        let (message, file) = state.read_with(cx, |state, _cx| {
+            let mut found = None;
+            for message in state.messages() {
+                if let Some(attached) = message.attachments.first() {
+                    found = Some((message.id, attached.id));
+                }
+            }
+            found.expect("the post arrived with its file")
+        });
+        let MessageId(message) = message;
+        let tuclaw_core::model::FileId(file) = file;
+        let card: &'static str = format!("message-{message}-file-{file}").leak();
+        assert!(cx.debug_bounds(card).is_some(), "the file card is drawn");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[gpui::test]
+    fn files_dragged_over_the_window_show_the_drop_target_until_dropped(cx: &mut TestAppContext) {
+        let (_mock, _state, _feed, cx) = feed(cx);
+        let directory = std::env::temp_dir().join(format!("tuclaw-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let notes = directory.join("notes.txt");
+        std::fs::write(&notes, b"first line").unwrap();
+        let position = gpui::point(gpui::px(300.), gpui::px(300.));
+        let entered = || gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths(vec![notes.clone()].into()),
+        };
+        assert!(cx.debug_bounds("feed-drop").is_none());
+        cx.simulate_event(entered());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("feed-drop").is_some(),
+            "dragging shows the drop target"
+        );
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("feed-drop").is_none(),
+            "leaving the window hides it"
+        );
+        cx.simulate_event(entered());
+        cx.run_until_parked();
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-drop").is_none(), "dropping hides it");
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "and attaches the file"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[gpui::test]
+    fn a_refused_post_puts_the_files_back_with_the_reason(cx: &mut TestAppContext) {
+        let (_mock, state, _feed, cx) = feed(cx);
+        state.update(cx, |state, cx| {
+            state
+                .send_draft(
+                    crate::state::Draft {
+                        body: "look".to_string(),
+                        addressed: None,
+                        files: vec![crate::files::Picked {
+                            name: "huge.bin".to_string(),
+                            bytes: vec![0; crate::files::LIMIT + 1],
+                        }],
+                    },
+                    cx,
+                )
+                .expect("sent")
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("composer-file-0").is_some(),
+            "the file is back"
+        );
+        assert!(
+            cx.debug_bounds("composer-files-error").is_some(),
+            "the reason is shown"
+        );
+    }
+
+    #[gpui::test]
     fn a_streaming_run_is_drawn_and_then_replaced_by_its_answer(cx: &mut TestAppContext) {
         let (mock, state, feed, cx) = feed(cx);
         state.update(cx, |state, cx| {
@@ -2209,6 +2732,45 @@ mod tests {
             let last = state.messages().last().expect("the answer arrived");
             assert_eq!(last.author, Author::Agent(AgentId(1)));
         });
+        feed.read_with(cx, |feed, _cx| {
+            assert_eq!(feed.list.item_count(), feed.items.len())
+        });
+    }
+
+    #[gpui::test]
+    fn a_post_joined_into_the_running_turn_leaves_one_run_card(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        state.update(cx, |state, cx| {
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
+        });
+        mock.join_next_post();
+        state.update(cx, |state, cx| {
+            state.send("okay?".to_string(), cx).expect("queued")
+        });
+        cx.run_until_parked();
+        mock.pump_control();
+        for _ in 0..4 {
+            mock.step();
+        }
+        cx.run_until_parked();
+        assert_eq!(runs(&feed, cx).len(), 2);
+        let mut queued = 2;
+        while queued > 0 && mock.step() {
+            cx.run_until_parked();
+            queued = 0;
+            for run in runs(&feed, cx) {
+                if run.state == RunState::Queued {
+                    queued += 1;
+                }
+            }
+        }
+        let working = runs(&feed, cx);
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0].state, RunState::Running);
+        assert!(cx.debug_bounds("run-queued").is_none());
+        play(&mock, cx);
+        assert!(runs(&feed, cx).is_empty());
+        assert!(cx.debug_bounds("run-queued").is_none());
         feed.read_with(cx, |feed, _cx| {
             assert_eq!(feed.list.item_count(), feed.items.len())
         });

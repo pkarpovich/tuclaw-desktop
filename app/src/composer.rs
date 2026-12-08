@@ -1,17 +1,22 @@
 use anyhow::Result;
 use gpui::{
     App, BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, Render, SharedString, Subscription, Window, actions, div, prelude::*, px,
+    KeyBinding, PathPromptOptions, Render, SharedString, Subscription, Window, actions, div,
+    prelude::*, px,
 };
 use gpui_kit::base::input::{
     Enter, Escape, IndentInline, MoveDown, MoveUp, Textarea, TextareaState,
 };
 
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use crate::control::{button, row_button};
+use crate::files::{self, Picked};
 use crate::icon::{Glyph, icon, spinner};
 use crate::message;
 use crate::plain;
-use crate::state::{AppState, Draft, Mention, Recording};
+use crate::state::{AppState, Draft, Mention, Recording, Returned};
 use crate::theme;
 
 actions!(composer, [ToggleTalk]);
@@ -45,6 +50,8 @@ pub struct Composer {
     state: Option<Entity<AppState>>,
     mentions: Option<MentionMenu>,
     picked: Vec<Mention>,
+    files: Vec<Picked>,
+    file_error: Option<String>,
     _observation: Subscription,
     _state_observation: Option<Subscription>,
 }
@@ -77,6 +84,8 @@ impl Composer {
             state: None,
             mentions: None,
             picked: Vec::new(),
+            files: Vec::new(),
+            file_error: None,
             _observation: observation,
             _state_observation: None,
         }
@@ -86,6 +95,98 @@ impl Composer {
         self._state_observation = Some(cx.observe(&state, |_composer, _state, cx| cx.notify()));
         self.state = Some(state);
         self
+    }
+
+    pub fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.spawn(async move |composer, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { files::read(&paths) })
+                .await;
+            composer
+                .update(cx, |composer, cx| composer.take_files(read, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn take_files(&mut self, read: (Vec<Picked>, Option<String>), cx: &mut Context<Self>) {
+        let (picked, refused) = read;
+        self.file_error = refused;
+        for file in picked {
+            if self.files.len() == files::COUNT {
+                self.file_error = Some(format!("A message takes at most {} files", files::COUNT));
+                break;
+            }
+            self.files.push(file);
+        }
+        cx.notify();
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |composer, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            composer
+                .update(cx, |composer, cx| composer.add_paths(paths, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.files.len() {
+            self.files.remove(index);
+        }
+        self.file_error = None;
+        cx.notify();
+    }
+
+    pub fn restore_files(
+        &mut self,
+        returned: Returned,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Returned {
+            text,
+            files,
+            reason,
+        } = returned;
+        if self.input.read(cx).value().trim().is_empty() {
+            self.restore(text, window, cx);
+        }
+        self.files = files;
+        self.file_error = Some(reason);
+        cx.notify();
+    }
+
+    fn files_status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let uploading = match &self.state {
+            Some(state) => state.read(cx).uploading(),
+            None => false,
+        };
+        let line = div().px(px(15.)).pt(px(6.)).text_size(px(11.5));
+        if uploading {
+            return Some(
+                line.debug_selector(|| "composer-files-sending".to_string())
+                    .text_color(theme::text_muted())
+                    .child("Sending files…"),
+            );
+        }
+        let reason = self.file_error.clone()?;
+        Some(
+            line.debug_selector(|| "composer-files-error".to_string())
+                .text_color(theme::accent())
+                .child(SharedString::from(reason)),
+        )
     }
 
     fn toggle_talk(&mut self, _action: &ToggleTalk, _window: &mut Window, cx: &mut Context<Self>) {
@@ -515,17 +616,20 @@ impl Composer {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.input.read(cx).value().to_string();
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && self.files.is_empty() {
             return;
         }
         let draft = Draft {
             addressed: addressee(&body, &self.picked),
             body,
+            files: self.files.clone(),
         };
         let Ok(()) = (self.on_submit)(draft, cx) else {
             return;
         };
         self.picked.clear();
+        self.files.clear();
+        self.file_error = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
@@ -560,6 +664,15 @@ impl Composer {
     fn feed_shape(&self, sendable: Sendable, cx: &mut Context<Self>) -> impl IntoElement {
         let reply = self.reply_bar(cx);
         let mentions = self.mention_menu(cx);
+        let remover = cx.entity();
+        let chips = files::chips(
+            &self.files,
+            Rc::new(move |index, _window, cx| {
+                remover.update(cx, |composer, cx| composer.remove_file(index, cx))
+            }),
+        );
+        let status = self.files_status(cx);
+        let dropping = cx.has_active_drag();
         div()
             .on_action(cx.listener(Self::toggle_talk))
             .capture_action(cx.listener(Self::up))
@@ -577,15 +690,28 @@ impl Composer {
                     .flex_col()
                     .children(mentions)
                     .children(reply)
+                    .children(chips)
+                    .children(status)
                     .rounded(px(14.))
                     .bg(theme::raised())
                     .border_1()
-                    .border_color(theme::border())
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(2.), theme::shadow())
-                            .blur_radius(px(10.))
-                            .spread_radius(px(-4.)),
-                    ])
+                    .border_color(if dropping {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .shadow(if dropping {
+                        vec![
+                            BoxShadow::new(px(0.), px(0.), theme::accent_soft())
+                                .spread_radius(px(4.)),
+                        ]
+                    } else {
+                        vec![
+                            BoxShadow::new(px(0.), px(2.), theme::shadow())
+                                .blur_radius(px(10.))
+                                .spread_radius(px(-4.)),
+                        ]
+                    })
                     .child(
                         div()
                             .flex()
@@ -626,7 +752,28 @@ impl Composer {
                                     }))
                                     .child(icon(Glyph::Mention, px(16.), theme::text_secondary())),
                             )
-                            .child(tool(Glyph::Attach))
+                            .child(
+                                button("composer-attach")
+                                    .accessibility_label("Attach files")
+                                    .flex_none()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .rounded(px(8.))
+                                    .when(dropping, |button| button.bg(theme::accent_soft()))
+                                    .hover(|style| style.bg(theme::sunken()))
+                                    .on_click(cx.listener(|composer, _event, _window, cx| {
+                                        composer.pick_files(cx)
+                                    }))
+                                    .child(icon(
+                                        Glyph::Attach,
+                                        px(16.),
+                                        if dropping {
+                                            theme::accent()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    )),
+                            )
                             .child(tool(Glyph::Emoji))
                             .child(tool(Glyph::Format))
                             .child(div().flex_1())
@@ -639,7 +786,7 @@ impl Composer {
 
 impl Render for Composer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sendable = if self.input.read(cx).value().trim().is_empty() {
+        let sendable = if self.input.read(cx).value().trim().is_empty() && self.files.is_empty() {
             Sendable::Blank
         } else {
             Sendable::Ready

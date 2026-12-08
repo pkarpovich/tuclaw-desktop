@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use tuclaw_core::v3::{Outcome, Pause, Task, TaskId, TaskRun, TaskStatus};
 
 use crate::automation::{outcome_tone, schedule_text};
-use crate::control::{AvatarSize, Face, avatar, button, row_button};
+use crate::control::{AvatarSize, Face, Size, Tone, action, avatar, button, row_button};
 use crate::icon::{Glyph, icon};
 use crate::link;
 use crate::local::{self, clock};
@@ -125,41 +125,34 @@ impl AutomationsView {
         let id = task.id.clone();
         let raw = task.id.0.clone();
         actions = actions.child(
-            button(format!("automation-toggle-{raw}"))
-                .gap(px(5.))
-                .px(px(9.))
-                .py(px(5.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme::border())
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.bg(theme::sunken()))
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    let id = id.clone();
-                    view.state
-                        .update(cx, |state, cx| state.set_task_paused(id, pause, cx));
-                }))
-                .child(icon(glyph, px(11.), theme::text_secondary()))
-                .child(label),
+            action(
+                format!("automation-toggle-{raw}"),
+                Tone::Outline,
+                Size::Medium,
+            )
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(cx.listener(move |view, _event, _window, cx| {
+                let id = id.clone();
+                view.state
+                    .update(cx, |state, cx| state.set_task_paused(id, pause, cx));
+            }))
+            .child(icon(glyph, px(11.), theme::text_secondary()))
+            .child(label),
         );
         let confirming = self.confirming.as_ref() == Some(&task.id);
         let id = task.id.clone();
         actions.child(if confirming {
-            button(format!("automation-cancel-{raw}"))
-                .px(px(9.))
-                .py(px(5.))
-                .rounded(px(7.))
-                .bg(theme::accent())
-                .text_color(theme::chip_text())
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    view.confirming = None;
-                    let id = id.clone();
-                    view.state.update(cx, |state, cx| state.cancel_task(id, cx));
-                }))
-                .child("Cancel it")
+            action(
+                format!("automation-cancel-{raw}"),
+                Tone::Primary,
+                Size::Medium,
+            )
+            .on_click(cx.listener(move |view, _event, _window, cx| {
+                view.confirming = None;
+                let id = id.clone();
+                view.state.update(cx, |state, cx| state.cancel_task(id, cx));
+            }))
+            .child("Cancel it")
         } else {
             button(format!("automation-cancel-{raw}"))
                 .accessibility_label("Cancel the automation")
@@ -180,15 +173,6 @@ impl Render for AutomationsView {
         let state = self.state.read(cx);
         let tasks = state.tasks().to_vec();
         let selected = state.selected_task().cloned();
-        let mut active = 0;
-        let mut paused = 0;
-        for task in &tasks {
-            match group_of(task.status) {
-                Group::Active => active += 1,
-                Group::Paused => paused += 1,
-                Group::Finished => {}
-            }
-        }
         let mut list = div()
             .id("automations-list")
             .debug_selector(|| "automations-list".to_string())
@@ -236,7 +220,6 @@ impl Render for AutomationsView {
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(header(active, paused))
             .child(list)
     }
 }
@@ -251,28 +234,17 @@ fn group_of(status: TaskStatus) -> Group {
     }
 }
 
-fn header(active: usize, paused: usize) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(20.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Automations"),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_muted())
-                .child(format!("{active} active · {paused} paused")),
-        )
+pub fn summary(state: &AppState) -> String {
+    let mut active = 0;
+    let mut paused = 0;
+    for task in state.tasks() {
+        match group_of(task.status) {
+            Group::Active => active += 1,
+            Group::Paused => paused += 1,
+            Group::Finished => {}
+        }
+    }
+    format!("{active} active · {paused} paused")
 }
 
 fn empty() -> Div {

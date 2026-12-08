@@ -1,0 +1,42 @@
+{
+  "messages": [{
+    "id": 15268,
+    "surface_id": 1,
+    "kind": "user",
+    "author": {"kind": "user"},
+    "addressed_agent_id": null,
+    "reply_to_message_id": null,
+    "text": "Что нового по проектам?",
+    "run_id": null,
+    "origin": "user",
+    "channel": "desktop",
+    "client_message_id": "8b0c4f2e-1d7a-4c39-9e65-3a2b1c0d9f87",
+    "created_at": "2026-11-30T11:15:40Z",
+    "run_summary": null,
+    "attachments": [],
+    "suggested_replies": null
+  }],
+  "has_more": false,
+  "automations": [],
+  "chains": [{
+    "id": 429,
+    "surface_id": 1,
+    "message_id": 15268,
+    "kind": "user",
+    "state": "open",
+    "seq": 48211,
+    "created_at": "2026-11-30T11:15:40Z",
+    "finished_at": null,
+    "steps": [
+      {"id": 429, "parent_id": null, "kind": "user", "agent_id": 1, "customer_agent_id": null,
+       "surface_id": 1, "question_message_id": 15268, "state": "waiting", "outcome": null,
+       "created_at": "2026-11-30T11:15:40Z", "finished_at": null},
+      {"id": 430, "parent_id": 429, "kind": "agent", "agent_id": 3, "customer_agent_id": 1,
+       "surface_id": 36, "question_message_id": 15270, "state": "done", "outcome": "answered",
+       "created_at": "2026-11-30T11:15:47Z", "finished_at": "2026-11-30T11:15:57Z"},
+      {"id": 432, "parent_id": 429, "kind": "agent", "agent_id": 10, "customer_agent_id": 1,
+       "surface_id": 36, "question_message_id": 15274, "state": "open", "outcome": null,
+       "created_at": "2026-11-30T11:16:02Z", "finished_at": null}
+    ]
+  }]
+}

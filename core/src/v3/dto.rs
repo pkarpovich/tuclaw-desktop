@@ -554,6 +554,9 @@ pub struct Agent {
     /// Its avatar; `None` draws its initials.
     #[serde(default)]
     pub avatar_url: Option<AvatarUrl>,
+    /// When it was archived (v3.21); `None` while it is active.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
 }
 
 /// The person using the client, as `GET /me` answers.
@@ -623,7 +626,7 @@ impl Serialize for ModelChange {
 /// ```
 /// use tuclaw_core::v3::{AgentPatch, ModelChange};
 ///
-/// let reset = AgentPatch { description: None, model: ModelChange::Default };
+/// let reset = AgentPatch { description: None, model: ModelChange::Default, archived: None };
 /// assert_eq!(serde_json::to_string(&reset).unwrap(), r#"{"model":null}"#);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -634,6 +637,9 @@ pub struct AgentPatch {
     /// The model change.
     #[serde(skip_serializing_if = "ModelChange::is_keep")]
     pub model: ModelChange,
+    /// Archive (`true`) or unarchive (`false`) the agent (v3.21).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 /// The body of `PUT /surfaces/{id}/agents/{agent}`: how the agent is wired there.
@@ -748,6 +754,10 @@ pub struct RunSummary {
 pub enum AttachmentKind {
     /// A voice recording the message's text transcribes.
     Voice,
+    /// A PNG, JPEG, GIF or WebP picture (v3.19).
+    Image,
+    /// Any other file (v3.19).
+    File,
     /// A value this build does not know.
     #[serde(other)]
     Unknown,
@@ -779,6 +789,26 @@ pub struct Attachment {
     /// Its length, when known.
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// The file name it was sent with; `None` for a voice message or a file sent without one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// An image's width in pixels, when the daemon could read it.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// An image's height in pixels, when the daemon could read it.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// One file of a post with files (v3.19): a `file` part of the multipart body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePart {
+    /// The file name, sent as the part's `filename`.
+    pub name: Option<String>,
+    /// The media type, sent as the part's `Content-Type` when known.
+    pub mime: Option<String>,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// One message of a surface.
@@ -885,6 +915,170 @@ pub struct MessagesPage {
     /// The automation fires within the page's time range (the last 30 days only).
     #[serde(default)]
     pub automations: Vec<FireMark>,
+    /// Every open chain of the surface; only the newest page (no `before`) carries it, and it is
+    /// the whole set.
+    #[serde(default)]
+    pub chains: Option<Vec<Chain>>,
+}
+
+/// Identifies a chain; it is also the id of the chain's first step.
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::v3::ChainId;
+///
+/// let id: ChainId = serde_json::from_str("429").unwrap();
+/// assert_eq!(id, ChainId(429));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChainId(pub i64);
+
+/// Identifies one step of a chain, stable for the life of the chain.
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::v3::StepId;
+///
+/// let id: StepId = serde_json::from_str("430").unwrap();
+/// assert_eq!(id, StepId(430));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StepId(pub i64);
+
+/// What started a chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainKind {
+    /// A user message.
+    User,
+    /// A scheduled task.
+    Task,
+    /// A kind this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a chain still has work in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainState {
+    /// A step is open or waiting.
+    Open,
+    /// Every step ended; a client removes the line.
+    Closed,
+    /// A state this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a step of a chain answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainStepKind {
+    /// The user's message.
+    User,
+    /// A scheduled task.
+    Task,
+    /// Another agent's question.
+    Agent,
+    /// A kind this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where one step of a chain is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    /// The agent has work to do.
+    Open,
+    /// The agent waits for the steps under it.
+    Waiting,
+    /// The step ended; [`ChainStep::outcome`] says how.
+    Done,
+    /// The step failed.
+    Failed,
+    /// The step was cancelled.
+    Cancelled,
+    /// A state this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a done step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    /// The agent answered.
+    Answered,
+    /// The agent had nothing to add.
+    Silent,
+    /// An outcome this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One agent's part of a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStep {
+    /// The step.
+    pub id: StepId,
+    /// The step it answers to; `None` for the first step.
+    #[serde(default)]
+    pub parent_id: Option<StepId>,
+    /// What it answers.
+    pub kind: ChainStepKind,
+    /// The agent doing the work.
+    pub agent_id: AgentId,
+    /// The agent it answers; `None` when it answers the user or a task.
+    #[serde(default)]
+    pub customer_agent_id: Option<AgentId>,
+    /// The channel it runs in, which may differ from the chain's.
+    pub surface_id: SurfaceId,
+    /// The message that asked for it.
+    #[serde(default)]
+    pub question_message_id: Option<MessageId>,
+    /// Where it is.
+    pub state: StepState,
+    /// How it ended; only for [`StepState::Done`].
+    #[serde(default)]
+    pub outcome: Option<StepOutcome>,
+    /// When it was asked.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When it ended.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// Work that one message started and more than one agent takes part in, sent whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chain {
+    /// The chain.
+    pub id: ChainId,
+    /// The channel of the message that started it.
+    pub surface_id: SurfaceId,
+    /// The message that started it; `None` when that message is gone.
+    #[serde(default)]
+    pub message_id: Option<MessageId>,
+    /// What started it.
+    pub kind: ChainKind,
+    /// Whether it still has work in it.
+    pub state: ChainState,
+    /// The seq of its newest `chain.updated`; of two copies the larger wins.
+    pub seq: Seq,
+    /// When it began.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When it closed.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    /// Its steps in the order they began, the first step included.
+    pub steps: Vec<ChainStep>,
 }
 
 /// Identifies an automation (a scheduled task); the daemon names tasks with strings.
@@ -1348,6 +1542,43 @@ mod tests {
     }
 
     #[test]
+    fn images_and_files_decode_with_their_name_and_size() {
+        let page: MessagesPage =
+            serde_json::from_str(include_str!("../../testdata/v3/messages_page_files.json"))
+                .unwrap();
+        let attachments = &page.messages[0].attachments;
+        assert_eq!(
+            attachments[0],
+            Attachment {
+                id: AttachmentId(2114),
+                kind: AttachmentKind::Image,
+                mime: "image/png".into(),
+                size_bytes: 482_113,
+                duration_ms: None,
+                name: Some("Screenshot 2026-12-01.png".into()),
+                width: Some(2880),
+                height: Some(1800),
+            }
+        );
+        assert_eq!(attachments[1].kind, AttachmentKind::File);
+        assert_eq!(attachments[1].name.as_deref(), Some("report.csv"));
+        assert_eq!(attachments[1].mime, "text/csv");
+        assert_eq!(attachments[1].width, None);
+        let voice: MessagesPage =
+            serde_json::from_str(include_str!("../../testdata/v3/messages_page_voice.json"))
+                .unwrap();
+        let recording = &voice.messages[0].attachments[0];
+        assert_eq!(recording.kind, AttachmentKind::Voice);
+        assert_eq!((recording.name.as_ref(), recording.width), (None, None));
+        let unknown: Attachment = serde_json::from_str(
+            r#"{"id": 9, "kind": "sticker", "mime": "image/webp", "size_bytes": 10}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.kind, AttachmentKind::Unknown);
+        assert_eq!(unknown.name, None);
+    }
+
+    #[test]
     fn a_page_carries_its_automation_marks() {
         let page: MessagesPage = serde_json::from_str(MESSAGES_PAGE).unwrap();
         assert_eq!(page.automations.len(), 1);
@@ -1355,6 +1586,62 @@ mod tests {
         assert!(page.automations[0].run_id.is_none());
         let encoded = serde_json::to_value(&page.automations[0]).unwrap();
         assert!(encoded.get("run_id").is_none());
+    }
+
+    #[test]
+    fn a_page_carries_its_open_chains() {
+        let page: MessagesPage =
+            serde_json::from_str(include_str!("../../testdata/v3/messages_page_chains.json"))
+                .unwrap();
+        let chains = page.chains.expect("the newest page carries chains");
+        assert_eq!(chains.len(), 1);
+        let chain = &chains[0];
+        assert_eq!(chain.id, ChainId(429));
+        assert_eq!(chain.message_id, Some(MessageId(15268)));
+        assert_eq!(chain.kind, ChainKind::User);
+        assert_eq!(chain.state, ChainState::Open);
+        assert_eq!(chain.seq, Seq(48211));
+        assert_eq!(chain.steps.len(), 3);
+        let first = &chain.steps[0];
+        assert_eq!(first.parent_id, None);
+        assert_eq!(first.state, StepState::Waiting);
+        assert_eq!(first.customer_agent_id, None);
+        let answered = &chain.steps[1];
+        assert_eq!(answered.parent_id, Some(StepId(429)));
+        assert_eq!(answered.kind, ChainStepKind::Agent);
+        assert_eq!(answered.surface_id, SurfaceId(36));
+        assert_eq!(answered.state, StepState::Done);
+        assert_eq!(answered.outcome, Some(StepOutcome::Answered));
+        assert_eq!(
+            answered.finished_at,
+            Some(datetime!(2026-11-30 11:15:57 UTC))
+        );
+        assert_eq!(chain.steps[2].state, StepState::Open);
+    }
+
+    #[test]
+    fn only_the_newest_page_carries_chains() {
+        let page: MessagesPage = serde_json::from_str(MESSAGES_PAGE).unwrap();
+        assert_eq!(page.chains, Some(Vec::new()));
+        let older: MessagesPage =
+            serde_json::from_str(r#"{"messages": [], "has_more": true}"#).unwrap();
+        assert_eq!(older.chains, None);
+    }
+
+    #[test]
+    fn unknown_chain_values_fall_back() {
+        let step: ChainStep = serde_json::from_value(serde_json::json!({
+            "id": 7, "parent_id": 6, "kind": "probe", "agent_id": 2, "surface_id": 1,
+            "state": "paused", "outcome": "deferred", "created_at": "2026-11-30T11:15:40Z"
+        }))
+        .unwrap();
+        assert_eq!(step.kind, ChainStepKind::Unknown);
+        assert_eq!(step.state, StepState::Unknown);
+        assert_eq!(step.outcome, Some(StepOutcome::Unknown));
+        let kind: ChainKind = serde_json::from_str(r#""webhook""#).unwrap();
+        assert_eq!(kind, ChainKind::Unknown);
+        let state: ChainState = serde_json::from_str(r#""archived""#).unwrap();
+        assert_eq!(state, ChainState::Unknown);
     }
     const AVATAR_SET: &str = include_str!("../../testdata/v3/avatar_set.json");
 
@@ -1489,6 +1776,23 @@ mod tests {
         );
         assert_eq!(surfaces[1].last_message_at, None);
         assert_eq!(surfaces[1].live_run, None);
+    }
+
+    #[test]
+    fn an_archived_agent_carries_its_time_and_a_patch_can_archive() {
+        let agents: Vec<Agent> = serde_json::from_str(AGENTS).unwrap();
+        assert_eq!(agents[0].archived_at, None);
+        assert_eq!(agents[2].name, "Old Bot");
+        assert_eq!(agents[2].archived_at, Some(datetime!(2026-12-03 10:00 UTC)));
+        let archive = AgentPatch {
+            description: None,
+            model: ModelChange::Keep,
+            archived: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_string(&archive).unwrap(),
+            r#"{"archived":true}"#
+        );
     }
 
     #[test]

@@ -138,6 +138,7 @@ impl Render for ProfilePanel {
                 Field::Name => (Some(error.message), None),
                 Field::Description => (None, Some(error.message)),
                 Field::Model => (None, None),
+                Field::Archive => (None, None),
             },
             None => (None, None),
         };

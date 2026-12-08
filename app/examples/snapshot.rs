@@ -18,6 +18,7 @@ fn main() {
     let open_logs = std::env::args().any(|arg| arg == "--open-logs");
     let inspect = std::env::args().any(|arg| arg == "--inspect");
     let profile = std::env::args().any(|arg| arg == "--profile");
+    let channel_settings = std::env::args().any(|arg| arg == "--channel-settings");
     let automations = std::env::args().any(|arg| arg == "--automations");
     let recording = std::env::args().any(|arg| arg == "--recording");
     let picture = std::env::args().any(|arg| arg == "--picture");
@@ -145,6 +146,16 @@ fn main() {
     }
     if profile {
         cx.update(|cx| state.update(cx, |state, cx| state.open_profile(cx)));
+        cx.run_until_parked();
+    }
+    if channel_settings {
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                if let Some(channel) = state.selected() {
+                    state.open_channel_settings(channel, cx);
+                }
+            })
+        });
         cx.run_until_parked();
     }
     if grouped {

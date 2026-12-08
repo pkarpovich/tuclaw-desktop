@@ -18,7 +18,8 @@ icon_assets!(
         ChevronRight,
         Copy,
         Ellipsis,
-        Folder,
+        File,
+        GripVertical,
         Hash,
         List,
         LoaderCircle,
@@ -82,13 +83,14 @@ pub enum Glyph {
     Up,
     Down,
     Rename,
-    Folder,
+    Grip,
     Channels,
     Copy,
+    File,
 }
 
 impl Glyph {
-    pub const ALL: [Glyph; 37] = [
+    pub const ALL: [Glyph; 38] = [
         Glyph::Send,
         Glyph::Mention,
         Glyph::Agents,
@@ -123,9 +125,10 @@ impl Glyph {
         Glyph::Up,
         Glyph::Down,
         Glyph::Rename,
-        Glyph::Folder,
+        Glyph::Grip,
         Glyph::Channels,
         Glyph::Copy,
+        Glyph::File,
     ];
 
     fn name(self) -> IconName {
@@ -164,9 +167,10 @@ impl Glyph {
             Glyph::Up => IconName::MoveUp,
             Glyph::Down => IconName::MoveDown,
             Glyph::Rename => IconName::Pencil,
-            Glyph::Folder => IconName::Folder,
+            Glyph::Grip => IconName::GripVertical,
             Glyph::Channels => IconName::List,
             Glyph::Copy => IconName::Copy,
+            Glyph::File => IconName::File,
         }
     }
 }

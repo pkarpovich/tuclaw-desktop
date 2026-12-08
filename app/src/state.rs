@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -7,8 +8,8 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{AsyncApp, Context, EventEmitter, Task, WeakEntity};
 use time::OffsetDateTime;
 use tuclaw_core::model::{
-    Agent, AgentId, Author, Channel, ChannelId, Choice, Message, MessageId, Picture, RecordingId,
-    Span, Voice, Weight,
+    Agent, AgentId, Attached, Author, Channel, ChannelId, Choice, FileId, Message, MessageId,
+    Picture, RecordingId, Span, Voice, Weight,
 };
 use tuclaw_core::v3::{
     self, Applied, Backoff, ClientFrame, ClientMessageId, Frame, InputAccepted, Post, Run, RunId,
@@ -16,9 +17,11 @@ use tuclaw_core::v3::{
 };
 
 use crate::agent_settings::{
-    self, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
+    self, Archiving, Field, FieldError, Joinable, Saving, Settings, Target, Toast, TopicRow, Undo,
 };
+use crate::attention::{IDLE_LIMIT, Idle, NoIdle};
 use crate::audio::{self, Pcm, PeakCache, Speaker, Waveform};
+use crate::files::{self, FileShelf, Picked};
 use crate::link::{self, Source};
 use crate::notify::Alert;
 use crate::people::{self, Gallery, Me, People};
@@ -94,6 +97,15 @@ pub enum StateEvent {
     ChannelsChanged,
     Alert(Alert),
     ReplyStarted,
+    ChainsChanged,
+    FilesFailed(Returned),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returned {
+    pub text: String,
+    pub files: Vec<Picked>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +158,7 @@ struct Pending {
 pub struct Draft {
     pub body: String,
     pub addressed: Option<AgentId>,
+    pub files: Vec<Picked>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,11 +215,14 @@ pub struct AppState {
     toast: Option<Toast>,
     next_toast: u64,
     fires: Vec<v3::FireMark>,
+    chains: BTreeMap<v3::ChainId, v3::Chain>,
     tasks: Vec<v3::Task>,
     selected_task: Option<v3::TaskId>,
     task_runs: HashMap<v3::TaskId, Vec<v3::TaskRun>>,
     run_logs: HashMap<String, RunLog>,
     speaker: Box<dyn Speaker>,
+    idle: Box<dyn Idle>,
+    arrived: HashSet<MessageId>,
     recorder: Box<dyn Recorder>,
     pictures: Shelf,
     viewer: Option<Viewed>,
@@ -223,6 +239,9 @@ pub struct AppState {
     waveforms: HashMap<RecordingId, Waveform>,
     unreadable: HashSet<RecordingId>,
     peak_cache: Option<PeakCache>,
+    files: FileShelf,
+    file_cache: Option<PathBuf>,
+    uploading: bool,
     filling: Filling,
     _waveforms: Option<Task<()>>,
     me: Me,
@@ -267,11 +286,14 @@ impl AppState {
             toast: None,
             next_toast: 0,
             fires: Vec::new(),
+            chains: BTreeMap::new(),
             tasks: Vec::new(),
             selected_task: None,
             task_runs: HashMap::new(),
             run_logs: HashMap::new(),
             speaker,
+            idle: Box::new(NoIdle),
+            arrived: HashSet::new(),
             recorder: Box::new(NoRecorder),
             pictures: Shelf::new(),
             viewer: None,
@@ -289,6 +311,9 @@ impl AppState {
             waveforms: HashMap::new(),
             unreadable: HashSet::new(),
             peak_cache: None,
+            files: FileShelf::new(),
+            file_cache: None,
+            uploading: false,
             filling: Filling::Idle,
             _waveforms: None,
             me: Me::default(),
@@ -296,6 +321,20 @@ impl AppState {
             requested: HashSet::new(),
             _link: None,
         }
+    }
+
+    pub fn with_idle(mut self, idle: Box<dyn Idle>) -> AppState {
+        self.idle = idle;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_idle(&mut self, idle: Box<dyn Idle>) {
+        self.idle = idle;
+    }
+
+    pub fn attentive(&self) -> bool {
+        self.window_active && self.idle.since_input() < IDLE_LIMIT
     }
 
     pub fn with_recorder(mut self, recorder: Box<dyn Recorder>) -> AppState {
@@ -523,45 +562,31 @@ impl AppState {
         .detach();
     }
 
-    pub fn move_channel(
+    pub fn place_channel(
         &mut self,
         channel: ChannelId,
-        direction: Direction,
+        group: Option<v3::GroupId>,
+        before: Option<ChannelId>,
         cx: &mut Context<Self>,
     ) {
         let surface = link::surface_id(channel);
-        let mut group = None;
-        for candidate in &self.surfaces {
-            if candidate.id == surface {
-                group = Some(candidate.group_id);
-            }
-        }
-        let Some(group) = group else {
+        let before = before.map(link::surface_id);
+        if before == Some(surface) {
             return;
-        };
+        }
         let mut siblings = Vec::new();
         for candidate in link::sidebar_order(&self.surfaces, &self.groups) {
-            if candidate.group_id == group {
+            if candidate.group_id == group && candidate.id != surface {
                 siblings.push(candidate.id);
             }
         }
-        let mut index = None;
-        for (position, candidate) in siblings.iter().enumerate() {
-            if *candidate == surface {
-                index = Some(position);
+        let mut index = siblings.len();
+        for (position, id) in siblings.iter().enumerate() {
+            if Some(*id) == before {
+                index = position;
             }
         }
-        let Some(index) = index else {
-            return;
-        };
-        let other = match direction {
-            Direction::Up => index.checked_sub(1),
-            Direction::Down => Some(index + 1).filter(|next| *next < siblings.len()),
-        };
-        let Some(other) = other else {
-            return;
-        };
-        siblings.swap(index, other);
+        siblings.insert(index, surface);
         let mut placements = Vec::new();
         for (position, id) in siblings.into_iter().enumerate() {
             placements.push(v3::Placement {
@@ -643,7 +668,8 @@ impl AppState {
     pub fn is_fresh(&self, message: &Message) -> bool {
         let MessageId(raw) = message.id;
         let unseen = raw > 0 && !self.seen.contains(&message.id);
-        let past = self.divider.is_some_and(|cursor| message.id > cursor);
+        let past = self.divider.is_some_and(|cursor| message.id > cursor)
+            || self.arrived.contains(&message.id);
         let theirs = match message.weight {
             Weight::Mine => false,
             Weight::Reply => true,
@@ -653,25 +679,11 @@ impl AppState {
     }
 
     pub fn mark_seen(&mut self, messages: Vec<MessageId>, cx: &mut Context<Self>) {
-        if !self.window_active || messages.is_empty() {
+        if !self.attentive() || messages.is_empty() {
             return;
-        }
-        let mut newest = MessageId(0);
-        for message in &messages {
-            newest = newest.max(*message);
         }
         let mut changed = false;
         for message in messages {
-            changed |= self.seen.insert(message);
-        }
-        let mut older = Vec::new();
-        for message in &self.messages {
-            let MessageId(raw) = message.id;
-            if raw > 0 && message.id < newest {
-                older.push(message.id);
-            }
-        }
-        for message in older {
             changed |= self.seen.insert(message);
         }
         if changed {
@@ -706,13 +718,7 @@ impl AppState {
     }
 
     fn count_unread(&mut self, message: &v3::Message, cx: &mut Context<Self>) {
-        let counted = match message.author.kind {
-            v3::AuthorKind::User => false,
-            v3::AuthorKind::Agent => true,
-            v3::AuthorKind::System => true,
-            v3::AuthorKind::Unknown => true,
-        };
-        if !counted {
+        if !counts_as_unread(message) {
             return;
         }
         let channel = link::channel_id(message.surface_id);
@@ -784,6 +790,14 @@ impl AppState {
             if candidate.id == channel {
                 candidate.unread = unread as usize;
                 candidate.replies = unread_replies as usize;
+            }
+        }
+        if self.selected == Some(channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 && message.id <= cursor {
+                    self.seen.insert(message.id);
+                }
             }
         }
     }
@@ -859,13 +873,51 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn clear_unread_mark(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+    pub fn mark_channel_read(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.held == Some(channel) {
             self.held = None;
         }
         self.set_marked(channel, false);
-        let request = self.client.mark_read(link::surface_id(channel), None);
-        self.send_read(channel, request, cx);
+        for candidate in &mut self.channels {
+            if candidate.id == channel {
+                candidate.unread = 0;
+                candidate.replies = 0;
+            }
+        }
+        let mut loaded = None;
+        if self.selected == Some(channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 {
+                    loaded = Some(link::v3_message_id(message.id));
+                }
+            }
+        }
+        let surface = link::surface_id(channel);
+        let client = self.client.clone();
+        let newest_page = match loaded {
+            Some(_) => None,
+            None => Some(client.messages(surface, 1)),
+        };
+        cx.spawn(async move |this, cx| {
+            let newest = match (loaded, newest_page) {
+                (Some(newest), _) => Some(newest),
+                (None, Some(page)) => match page.await {
+                    Ok(page) => page.messages.last().map(|message| message.id),
+                    Err(_) => None,
+                },
+                (None, None) => None,
+            };
+            let Ok(answer) = client.mark_read(surface, newest).await else {
+                return;
+            };
+            this.update(cx, |state, cx| {
+                state.apply_read(channel, answer);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1058,6 +1110,131 @@ impl AppState {
         }
         self.recording = Recording::Idle;
         cx.notify();
+    }
+
+    pub fn with_file_cache(mut self, directory: PathBuf) -> AppState {
+        self.file_cache = Some(directory);
+        self
+    }
+
+    pub fn files(&self) -> &FileShelf {
+        &self.files
+    }
+
+    pub fn uploading(&self) -> bool {
+        self.uploading
+    }
+
+    fn send_files(
+        &mut self,
+        text: String,
+        addressed: Option<AgentId>,
+        files: Vec<Picked>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(channel) = self.selected else {
+            bail!("no channel is selected");
+        };
+        if self.uploading {
+            bail!("a post with files is still being sent");
+        }
+        if files.len() > files::COUNT {
+            bail!("a message takes at most {} files", files::COUNT);
+        }
+        let reply_to = self.replying.take();
+        let post = Post {
+            text: text.clone(),
+            addressed_agent_id: addressed.map(link::v3_agent_id),
+            client_message_id: ClientMessageId::random(),
+            reply_to_message_id: reply_to.map(link::v3_message_id),
+        };
+        let mut parts = Vec::new();
+        for Picked { name, bytes } in &files {
+            parts.push(v3::FilePart {
+                name: Some(name.clone()),
+                mime: None,
+                bytes: bytes.clone(),
+            });
+        }
+        let request = self
+            .client
+            .post_files(link::surface_id(channel), &post, parts);
+        self.uploading = true;
+        cx.spawn(async move |this, cx| {
+            let posted = request.await;
+            this.update(cx, |state, cx| {
+                state.uploading = false;
+                if let Err(error) = posted {
+                    cx.emit(StateEvent::FilesFailed(Returned {
+                        text,
+                        files,
+                        reason: failure_reason(&error),
+                    }));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn fill_files(&mut self, cx: &mut Context<Self>) {
+        for id in files::wanted(&self.messages, &self.files) {
+            self.files.insert(id, Remote::Loading);
+            let FileId(raw) = id;
+            let request = self.client.attachment(v3::AttachmentId(raw));
+            cx.spawn(async move |this, cx| {
+                let remote = match request.await {
+                    Ok(bytes) => match pictures::decode(bytes) {
+                        Some(shown) => Remote::Ready(shown),
+                        None => Remote::Failed,
+                    },
+                    Err(_) => Remote::Failed,
+                };
+                this.update(cx, |state, cx| {
+                    state.files.insert(id, remote);
+                    cx.emit(StateEvent::PicturesLoaded);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    pub fn open_file(&mut self, attached: Attached, cx: &mut Context<Self>) {
+        let saved = self.save_file(attached, cx);
+        cx.spawn(async move |_this, cx| {
+            if let Some(path) = saved.await {
+                cx.update(|cx| cx.open_with_system(&path));
+            }
+        })
+        .detach();
+    }
+
+    fn save_file(&self, attached: Attached, cx: &mut Context<Self>) -> Task<Option<PathBuf>> {
+        let Some(directory) = self.file_cache.clone() else {
+            return Task::ready(None);
+        };
+        let FileId(raw) = attached.id;
+        let path = directory
+            .join(raw.to_string())
+            .join(safe_name(&files::shown_name(&attached)));
+        if path.is_file() {
+            return Task::ready(Some(path));
+        }
+        let request = self.client.attachment(v3::AttachmentId(raw));
+        cx.spawn(async move |_this, cx| {
+            let bytes = request.await.ok()?;
+            let target = path.clone();
+            cx.background_executor()
+                .spawn(async move { write_file(&target, &bytes) })
+                .await
+                .ok()?;
+            Some(path)
+        })
     }
 
     pub fn with_peak_cache(mut self, cache: PeakCache) -> AppState {
@@ -1262,14 +1439,7 @@ impl AppState {
     }
 
     pub fn wired_agents(&self, channel: ChannelId) -> usize {
-        let surface = link::surface_id(channel);
-        let mut count = 0;
-        for candidate in &self.surfaces {
-            if candidate.id == surface {
-                count = candidate.agents.len();
-            }
-        }
-        count
+        self.wired_directory(channel).len()
     }
 
     pub fn is_expanded(&self, message: MessageId) -> bool {
@@ -1415,6 +1585,69 @@ impl AppState {
 
     pub fn is_open(&self, disclosure: Disclosure, by_default: bool) -> bool {
         by_default != self.toggled.contains(&disclosure)
+    }
+
+    pub fn chain_under(&self, message: MessageId) -> Option<crate::chain::Chain> {
+        let surface = link::surface_id(self.selected?);
+        let wanted = Some(link::v3_message_id(message));
+        for chain in self.chains.values() {
+            if chain.surface_id == surface
+                && chain.message_id == wanted
+                && chain.state == v3::ChainState::Open
+            {
+                return Some(link::chain(chain, &self.channels));
+            }
+        }
+        None
+    }
+
+    pub fn has_open_chain(&self) -> bool {
+        let Some(selected) = self.selected else {
+            return false;
+        };
+        let surface = link::surface_id(selected);
+        for chain in self.chains.values() {
+            if chain.surface_id == surface && chain.state == v3::ChainState::Open {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn chain_updated(&mut self, chain: v3::Chain, cx: &mut Context<Self>) {
+        if let Some(known) = self.chains.get(&chain.id)
+            && known.seq >= chain.seq
+        {
+            return;
+        }
+        match chain.state {
+            v3::ChainState::Closed => {
+                self.chains.remove(&chain.id);
+            }
+            v3::ChainState::Open => {
+                self.chains.insert(chain.id, chain);
+            }
+            v3::ChainState::Unknown => {
+                self.chains.insert(chain.id, chain);
+            }
+        }
+        cx.emit(StateEvent::ChainsChanged);
+        cx.notify();
+    }
+
+    fn replace_chains(&mut self, surface: v3::SurfaceId, chains: Vec<v3::Chain>) {
+        let mut kept = BTreeMap::new();
+        for (id, chain) in std::mem::take(&mut self.chains) {
+            if chain.surface_id != surface {
+                kept.insert(id, chain);
+            }
+        }
+        for chain in chains {
+            if chain.surface_id == surface {
+                kept.insert(chain.id, chain);
+            }
+        }
+        self.chains = kept;
     }
 
     pub fn run_log(&self, run: &str) -> Option<&RunLog> {
@@ -1729,6 +1962,32 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn open_channel_settings(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        let back = match self.settings.take() {
+            Some(Settings { target: _, back }) => back,
+            None => self.inspector.take(),
+        };
+        self.settings = Some(Settings {
+            target: Target::Channel(channel),
+            back,
+        });
+        self.saving = Saving::Idle;
+        self.field_error = None;
+        self.toast = None;
+        self.channels_error = None;
+        cx.notify();
+    }
+
+    pub fn add_to_channel(
+        &mut self,
+        agent: AgentId,
+        surface: v3::SurfaceId,
+        change: v3::WiringChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.wire(agent, surface, change, None, cx);
+    }
+
     pub fn save_my_name(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name == self.me.name {
@@ -1852,6 +2111,7 @@ impl AppState {
         let patch = v3::AgentPatch {
             description: Some(text),
             model: v3::ModelChange::Keep,
+            archived: None,
         };
         self.update_agent(agent, patch, Field::Description, cx);
     }
@@ -1877,8 +2137,29 @@ impl AppState {
         let patch = v3::AgentPatch {
             description: None,
             model,
+            archived: None,
         };
         self.update_agent(agent, patch, Field::Model, cx);
+    }
+
+    pub fn archive_agent(&mut self, agent: AgentId, archiving: Archiving, cx: &mut Context<Self>) {
+        let patch = v3::AgentPatch {
+            description: None,
+            model: v3::ModelChange::Keep,
+            archived: Some(match archiving {
+                Archiving::Archive => true,
+                Archiving::Unarchive => false,
+            }),
+        };
+        self.update_agent(agent, patch, Field::Archive, cx);
+    }
+
+    pub fn led_with_others(&self, agent: AgentId) -> Vec<String> {
+        agent_settings::led_with_others(&self.surfaces, agent)
+    }
+
+    pub fn alone_in(&self, agent: AgentId) -> Vec<String> {
+        agent_settings::alone_in(&self.surfaces, agent)
     }
 
     fn update_agent(
@@ -1898,12 +2179,20 @@ impl AppState {
         }
         cx.notify();
         let request = self.client.update_agent(link::v3_agent_id(agent), &patch);
+        let wanted = patch.archived;
         cx.spawn(async move |this, cx| {
             let answer = request.await;
             this.update(cx, |state, cx| match answer {
                 Ok(updated) => {
+                    let ignored = agent_settings::archive_ignored(wanted, &updated);
                     state.store_agent(updated);
-                    state.saving = Saving::Saved;
+                    match ignored {
+                        Some(message) => {
+                            state.saving = Saving::Failed(message.clone());
+                            state.field_error = Some(FieldError { field, message });
+                        }
+                        None => state.saving = Saving::Saved,
+                    }
                     cx.notify();
                 }
                 Err(error) => {
@@ -2368,6 +2657,7 @@ impl AppState {
             self.held = None;
             self.replying = None;
             self.seen.clear();
+            self.arrived.clear();
             self.following = true;
             self.divider = self.divider_for(channel);
             self.selected = Some(channel);
@@ -2376,6 +2666,11 @@ impl AppState {
             self.fires.clear();
             if let Some(settings) = &mut self.settings {
                 settings.back = None;
+                match settings.target {
+                    Target::Channel(_) => settings.target = Target::Channel(channel),
+                    Target::Agent(_) => {}
+                    Target::Me => {}
+                }
             }
             self.messages.clear();
             self.history = History::Unknown;
@@ -2386,15 +2681,6 @@ impl AppState {
         }
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
-    }
-
-    pub fn active_segment(&self) -> Segment {
-        match self.view {
-            View::Agents => Segment::Agents,
-            View::Conversation => Segment::Channel,
-            View::Automations => Segment::Automations,
-            View::Channels => Segment::Channel,
-        }
     }
 
     pub fn activate_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
@@ -2414,14 +2700,22 @@ impl AppState {
             Draft {
                 body,
                 addressed: None,
+                files: Vec::new(),
             },
             cx,
         )
     }
 
     pub fn send_draft(&mut self, draft: Draft, cx: &mut Context<Self>) -> Result<()> {
-        let Draft { body, addressed } = draft;
+        let Draft {
+            body,
+            addressed,
+            files,
+        } = draft;
         let text = body.trim().to_string();
+        if !files.is_empty() {
+            return self.send_files(text, addressed, files, cx);
+        }
         if text.is_empty() {
             return Ok(());
         }
@@ -2438,6 +2732,7 @@ impl AppState {
             body: vec![Span::Text(text.clone())],
             sent_at: OffsetDateTime::now_utc(),
             voice: None,
+            attachments: Vec::new(),
             run: None,
             weight: Weight::Mine,
             reply_to,
@@ -2496,6 +2791,7 @@ impl AppState {
             body: vec![Span::Text(option.clone())],
             sent_at: crate::local::now(),
             voice: None,
+            attachments: Vec::new(),
             run: None,
             weight: Weight::Mine,
             reply_to: Some(answer),
@@ -2542,7 +2838,7 @@ impl AppState {
                 self.posted(client_message_id, Ok(posted), option, cx);
                 return;
             }
-            Err(v3::ApiError::Conflict) => Choice::Closed,
+            Err(v3::ApiError::Conflict(_)) => Choice::Closed,
             Err(_error) => Choice::Open,
         };
         let mut local = None;
@@ -2628,6 +2924,14 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn wired_ids(&self, channel: ChannelId) -> Vec<AgentId> {
+        let mut ids = Vec::new();
+        for agent in self.wired_directory(channel) {
+            ids.push(link::agent_id(agent.id));
+        }
+        ids
+    }
+
     fn wired_directory(&self, channel: ChannelId) -> Vec<&v3::Agent> {
         let surface = link::surface_id(channel);
         let mut wired = Vec::new();
@@ -2637,7 +2941,7 @@ impl AppState {
             }
             for wiring in &candidate.agents {
                 for agent in &self.directory {
-                    if agent.id == wiring.agent_id {
+                    if agent.id == wiring.agent_id && agent.archived_at.is_none() {
                         wired.push(agent);
                     }
                 }
@@ -2833,6 +3137,7 @@ impl AppState {
         self.messages = older;
         self.fill_waveforms(cx);
         self.fill_message_pictures(cx);
+        self.fill_files(cx);
         self.open_failed_logs(cx);
         cx.emit(StateEvent::OlderLoaded);
         cx.notify();
@@ -2882,6 +3187,9 @@ impl AppState {
         }
         self.messages = messages;
         self.merge_fires(page.automations);
+        if let Some(chains) = page.chains {
+            self.replace_chains(link::surface_id(channel), chains);
+        }
         self.history = if page.has_more {
             History::More
         } else {
@@ -2889,6 +3197,7 @@ impl AppState {
         };
         self.fill_waveforms(cx);
         self.fill_message_pictures(cx);
+        self.fill_files(cx);
         self.open_failed_logs(cx);
         cx.emit(StateEvent::MessagesLoaded);
         cx.notify();
@@ -3009,9 +3318,14 @@ impl AppState {
             Frame::Gap(_) => {
                 self.runs.clear();
                 self.queued.clear();
+                self.chains.clear();
                 true
             }
             Frame::InputAccepted(accepted) => self.accept(*accepted),
+            Frame::InputClaimed(event) => {
+                let ended = self.end_claimed(event.body.input_id);
+                self.apply_to_run(&frame) || ended
+            }
             Frame::RunStarted(event) => {
                 let mut claimed = None;
                 for (index, queued) in self.queued.iter_mut().enumerate() {
@@ -3078,6 +3392,10 @@ impl AppState {
                 self.surface_updated(updated, cx);
                 false
             }
+            Frame::ChainUpdated(updated) => {
+                self.chain_updated(updated.chain.clone(), cx);
+                false
+            }
             Frame::GroupsChanged(changed) => {
                 self.groups_changed(changed.groups.clone(), cx);
                 false
@@ -3109,6 +3427,20 @@ impl AppState {
         }
         self.queued.push(Run::queued(accepted));
         true
+    }
+
+    fn end_claimed(&mut self, input: v3::InputId) -> bool {
+        let mut waiting = Vec::new();
+        let mut ended = false;
+        for run in std::mem::take(&mut self.queued) {
+            if run.input_ids.contains(&input) {
+                ended = true;
+                continue;
+            }
+            waiting.push(run);
+        }
+        self.queued = waiting;
+        ended
     }
 
     fn apply_to_run(&mut self, frame: &Frame) -> bool {
@@ -3161,7 +3493,7 @@ impl AppState {
             return;
         };
         let shown = self.selected == Some(channel);
-        if shown && self.window_active && self.following {
+        if shown && self.attentive() && self.following {
             return;
         }
         let title = match agent.and_then(|agent| self.directory_agent(link::agent_id(agent))) {
@@ -3190,11 +3522,14 @@ impl AppState {
         if shown && self.held == self.selected {
             self.held = None;
         }
-        if !(shown && self.window_active && self.following) {
+        if !(shown && self.attentive() && self.following) {
             self.count_unread(message, cx);
         }
         if !shown {
             return;
+        }
+        if counts_as_unread(message) {
+            self.arrived.insert(link::message_id(message.id));
         }
         self.close_replies(message);
         let mapped = link::message(message);
@@ -3221,10 +3556,55 @@ impl AppState {
             self.messages.push(mapped);
             self.fill_waveforms(cx);
             self.fill_message_pictures(cx);
+            self.fill_files(cx);
+            self.fill_files(cx);
             self.open_failed_logs(cx);
         }
         cx.emit(StateEvent::MessageAppended);
         cx.notify();
+    }
+}
+
+fn failure_reason(error: &v3::ApiError) -> String {
+    match error {
+        v3::ApiError::Invalid(message) => message.clone(),
+        v3::ApiError::Refused { code: _, message } => message.clone(),
+        v3::ApiError::Unauthorized => error.to_string(),
+        v3::ApiError::NotFound => error.to_string(),
+        v3::ApiError::Conflict(message) => message.clone(),
+        v3::ApiError::Unavailable => error.to_string(),
+        v3::ApiError::Transport(_) => error.to_string(),
+        v3::ApiError::Decode(_) => error.to_string(),
+    }
+}
+
+fn safe_name(name: &str) -> String {
+    let mut safe = String::new();
+    for letter in name.chars() {
+        match letter {
+            '/' | '\\' | ':' => safe.push('_'),
+            letter => safe.push(letter),
+        }
+    }
+    match safe.trim_start_matches('.') {
+        "" => "file".to_string(),
+        _ => safe,
+    }
+}
+
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
+}
+
+fn counts_as_unread(message: &v3::Message) -> bool {
+    match message.author.kind {
+        v3::AuthorKind::User => false,
+        v3::AuthorKind::Agent => true,
+        v3::AuthorKind::System => true,
+        v3::AuthorKind::Unknown => true,
     }
 }
 
@@ -3315,7 +3695,7 @@ fn voice_failure(error: &v3::ApiError) -> String {
         v3::ApiError::Refused { code: _, message } => message.clone(),
         v3::ApiError::NotFound => "the channel is gone; not sent".into(),
         v3::ApiError::Unauthorized => "the daemon rejected the token".into(),
-        v3::ApiError::Conflict => "the recording was already sent elsewhere".into(),
+        v3::ApiError::Conflict(_) => "the recording was already sent elsewhere".into(),
         v3::ApiError::Unavailable => "the daemon is unavailable; not sent".into(),
         v3::ApiError::Transport(_) => "the daemon did not answer; not sent".into(),
         v3::ApiError::Decode(_) => "the daemon answered something unexpected".into(),
@@ -3339,7 +3719,8 @@ fn field_message(error: &v3::ApiError) -> String {
         v3::ApiError::Refused { code: _, message } => message.clone(),
         v3::ApiError::NotFound => "the agent is gone".into(),
         v3::ApiError::Unauthorized => "the daemon rejected the token".into(),
-        v3::ApiError::Conflict => "the change conflicts with the current state".into(),
+        v3::ApiError::Conflict(message) if !message.is_empty() => message.clone(),
+        v3::ApiError::Conflict(_) => "the change conflicts with the current state".into(),
         v3::ApiError::Unavailable => "the daemon is unavailable; not saved".into(),
         v3::ApiError::Transport(_) => "the daemon did not answer; not saved".into(),
         v3::ApiError::Decode(_) => "the daemon answered something unexpected".into(),
@@ -3396,8 +3777,10 @@ fn is_gap(frame: &Frame) -> bool {
         Frame::SurfaceRead(_) => false,
         Frame::SurfaceUpdated(_) => false,
         Frame::GroupsChanged(_) => false,
+        Frame::ChainUpdated(_) => false,
         Frame::TextDelta(_) => false,
         Frame::InputAccepted(_) => false,
+        Frame::InputClaimed(_) => false,
         Frame::Unknown(_) => false,
     }
 }
@@ -3471,7 +3854,9 @@ mod tests {
     use super::{
         AppState, Draft, Filter, Inspector, Link, Player, Segment, SidebarVisibility, TICK, View,
     };
-    use crate::testing::{FakeSpeaker, channel_named, loaded, mocked, play, speaking};
+    use crate::testing::{
+        FakeSpeaker, channel_named, kitchen_chain, loaded, mocked, play, speaking,
+    };
 
     #[gpui::test]
     fn settings_take_the_run_slot_and_give_it_back(cx: &mut TestAppContext) {
@@ -3690,7 +4075,6 @@ mod tests {
         });
         state.read_with(cx, |state, _cx| {
             assert_eq!(state.view(), View::Conversation);
-            assert_eq!(state.active_segment(), Segment::Channel);
         });
     }
 
@@ -3720,6 +4104,129 @@ mod tests {
         futures::executor::block_on(client.messages(v3::SurfaceId(1), 200))
             .expect("page")
             .messages
+    }
+
+    const SHOT: &[u8] = include_bytes!("../../core/testdata/v3/media/avatar_agent.png");
+
+    fn with_files(state: &AppState) -> &tuclaw_core::model::Message {
+        let mut found = None;
+        for message in state.messages() {
+            if !message.attachments.is_empty() {
+                found = Some(message);
+            }
+        }
+        found.expect("a message with files arrived")
+    }
+
+    fn picked(name: &str, bytes: &[u8]) -> crate::files::Picked {
+        crate::files::Picked {
+            name: name.to_string(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn send_files(
+        state: &Entity<AppState>,
+        cx: &mut TestAppContext,
+        body: &str,
+        files: Vec<crate::files::Picked>,
+    ) {
+        state.update(cx, |state, cx| {
+            state
+                .send_draft(
+                    Draft {
+                        body: body.to_string(),
+                        addressed: None,
+                        files,
+                    },
+                    cx,
+                )
+                .expect("sent")
+        });
+    }
+
+    #[gpui::test]
+    fn a_post_with_files_arrives_with_its_image_and_its_file(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        send_files(
+            &state,
+            cx,
+            "",
+            vec![picked("shot.png", SHOT), picked("notes.txt", b"first line")],
+        );
+        state.read_with(cx, |state, _cx| assert!(state.uploading()));
+        cx.run_until_parked();
+        play(&mock, cx);
+        state.read_with(cx, |state, _cx| {
+            assert!(!state.uploading());
+            let user_post = with_files(state);
+            assert_eq!(user_post.author, tuclaw_core::model::Author::User);
+            assert_eq!(user_post.attachments.len(), 2);
+            let image = &user_post.attachments[0];
+            let tuclaw_core::model::AttachedKind::Image { width, height } = image.kind else {
+                panic!("the png is an image, got {:?}", image.kind);
+            };
+            assert!(width.is_some() && height.is_some());
+            assert_eq!(
+                user_post.attachments[1].kind,
+                tuclaw_core::model::AttachedKind::File
+            );
+            let Some(crate::pictures::Remote::Ready(shown)) = state.files().get(&image.id) else {
+                panic!("the image was fetched and decoded");
+            };
+            assert!(shown.width > 0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_post_with_files_hands_the_draft_back(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let failures = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = failures.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&state, move |_state, event: &super::StateEvent, _cx| {
+                if let super::StateEvent::FilesFailed(returned) = event {
+                    seen.borrow_mut().push(returned.clone());
+                }
+            })
+        });
+        let huge = vec![0u8; crate::files::LIMIT + 1];
+        send_files(&state, cx, "look", vec![picked("huge.bin", &huge)]);
+        cx.run_until_parked();
+        let failures = failures.borrow();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].text, "look");
+        assert_eq!(failures[0].files.len(), 1);
+        assert!(
+            failures[0].reason.contains("20971520"),
+            "{}",
+            failures[0].reason
+        );
+        state.read_with(cx, |state, _cx| assert!(!state.uploading()));
+    }
+
+    #[gpui::test]
+    fn opening_a_file_saves_it_under_its_name(cx: &mut TestAppContext) {
+        let directory = std::env::temp_dir().join(format!("tuclaw-open-{}", std::process::id()));
+        let (mock, state) = loaded(cx);
+        state.update(cx, |state, _cx| state.file_cache = Some(directory.clone()));
+        send_files(&state, cx, "", vec![picked("notes.txt", b"first line")]);
+        cx.run_until_parked();
+        play(&mock, cx);
+        let attached = state.read_with(cx, |state, _cx| with_files(state).attachments[0].clone());
+        let tuclaw_core::model::FileId(raw) = attached.id;
+        let saved = state.update(cx, |state, cx| state.save_file(attached, cx));
+        cx.run_until_parked();
+        let saved = cx
+            .foreground_executor()
+            .block_test(saved)
+            .expect("the file is saved");
+        assert_eq!(saved, directory.join(raw.to_string()).join("notes.txt"));
+        assert_eq!(
+            std::fs::read(&saved).expect("the file is on disk"),
+            b"first line"
+        );
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     fn send_in_general(
@@ -3756,6 +4263,7 @@ mod tests {
                     Draft {
                         body: "@magnet_feed any releases?".to_string(),
                         addressed: Some(AgentId(3)),
+                        files: Vec::new(),
                     },
                     cx,
                 )
@@ -3838,6 +4346,337 @@ mod tests {
         state.read_with(cx, |state, _cx| {
             assert_eq!(state.link(), &Link::Live);
             assert_eq!(state.messages().len(), 32);
+        });
+    }
+
+    const JOINED_RUN: &str = "17881a8d-b15d-49ab-b5c9-1d72611f4be7";
+
+    fn wire(line: serde_json::Value) -> v3::Frame {
+        v3::decode(&line.to_string()).expect("a frame")
+    }
+
+    fn wire_accepted(input: i64) -> v3::Frame {
+        wire(serde_json::json!({
+            "v": 1, "type": "input.accepted", "surface_id": 1,
+            "payload": {"input_id": input, "surface_id": 1, "agent_id": 1}
+        }))
+    }
+
+    fn wire_message(seq: i64, message: serde_json::Value) -> v3::Frame {
+        wire(serde_json::json!({
+            "v": 1, "seq": seq, "type": "message.created", "surface_id": 1,
+            "payload": {"message": message}
+        }))
+    }
+
+    fn wire_run(seq: i64, type_name: &str, payload: serde_json::Value) -> v3::Frame {
+        wire(serde_json::json!({
+            "v": 1, "seq": seq, "type": type_name, "surface_id": 1, "run_id": JOINED_RUN,
+            "payload": payload
+        }))
+    }
+
+    struct JoinedTurn {
+        accepted_first: v3::Frame,
+        asked_first: v3::Frame,
+        accepted_second: v3::Frame,
+        asked_second: v3::Frame,
+        started: v3::Frame,
+        claimed: v3::Frame,
+        answered: v3::Frame,
+        finished: v3::Frame,
+    }
+
+    fn joined_turn(mock: &MockTransport) -> JoinedTurn {
+        let head = mock.head().0;
+        let user = |id: i64, text: &str| {
+            serde_json::json!({
+                "id": id, "surface_id": 1, "kind": "user",
+                "author": {"kind": "user", "agent_id": null},
+                "text": text, "run_id": null, "origin": "user",
+                "created_at": "2026-10-03T16:00:00Z"
+            })
+        };
+        JoinedTurn {
+            accepted_first: wire_accepted(5567),
+            asked_first: wire_message(head + 1, user(14899, "Chanterelles?")),
+            accepted_second: wire_accepted(5568),
+            asked_second: wire_message(head + 2, user(14900, "okay?")),
+            started: wire_run(
+                head + 3,
+                "run.started",
+                serde_json::json!({"agent_id": 1, "input_ids": [5567], "origin": "user", "turn_kind": "user"}),
+            ),
+            claimed: wire_run(
+                head + 4,
+                "input.claimed",
+                serde_json::json!({"input_id": 5568}),
+            ),
+            answered: wire_message(
+                head + 5,
+                serde_json::json!({
+                    "id": 14901, "surface_id": 1, "kind": "answer",
+                    "author": {"kind": "agent", "agent_id": 1},
+                    "reply_to_message_id": 14899,
+                    "text": "With cream.", "run_id": JOINED_RUN, "origin": "user",
+                    "created_at": "2026-10-03T16:00:31Z"
+                }),
+            ),
+            finished: wire_run(
+                head + 6,
+                "run.finished",
+                serde_json::json!({"is_error": false, "terminal_reason": "success"}),
+            ),
+        }
+    }
+
+    fn live(state: &AppState) -> Vec<(Option<v3::RunId>, v3::RunState)> {
+        let mut runs = Vec::new();
+        for run in state.live_runs() {
+            runs.push((run.id.clone(), run.state));
+        }
+        runs
+    }
+
+    fn joined() -> Option<v3::RunId> {
+        Some(v3::RunId(JOINED_RUN.into()))
+    }
+
+    #[gpui::test]
+    fn a_claimed_post_leaves_only_its_run_and_nothing_after_the_answer(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let turn = joined_turn(&mock);
+        state.update(cx, |state, cx| {
+            state.apply(turn.accepted_first, cx);
+            state.apply(turn.asked_first, cx);
+            state.apply(turn.accepted_second, cx);
+            state.apply(turn.asked_second, cx);
+            assert_eq!(
+                live(state),
+                vec![(None, v3::RunState::Queued), (None, v3::RunState::Queued)]
+            );
+            state.apply(turn.started, cx);
+            state.apply(turn.claimed, cx);
+            assert_eq!(live(state), vec![(joined(), v3::RunState::Running)]);
+            state.apply(turn.answered, cx);
+            state.apply(turn.finished, cx);
+            assert_eq!(live(state), Vec::new());
+        });
+    }
+
+    #[gpui::test]
+    fn an_accept_after_its_claim_queues_nothing(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let turn = joined_turn(&mock);
+        state.update(cx, |state, cx| {
+            state.apply(turn.accepted_first, cx);
+            state.apply(turn.asked_first, cx);
+            state.apply(turn.asked_second, cx);
+            state.apply(turn.started, cx);
+            state.apply(turn.claimed, cx);
+            state.apply(turn.accepted_second, cx);
+            assert_eq!(live(state), vec![(joined(), v3::RunState::Running)]);
+            state.apply(turn.answered, cx);
+            state.apply(turn.finished, cx);
+            assert_eq!(live(state), Vec::new());
+        });
+    }
+
+    #[gpui::test]
+    fn a_claim_replayed_after_a_reconnect_ends_the_queued_post(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        state.update(cx, |state, cx| {
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
+        });
+        mock.join_next_post();
+        state.update(cx, |state, cx| {
+            state.send("okay?".to_string(), cx).expect("queued")
+        });
+        cx.run_until_parked();
+        mock.pump_control();
+        for _ in 0..4 {
+            mock.step();
+        }
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                live(state),
+                vec![(None, v3::RunState::Queued), (None, v3::RunState::Queued)]
+            )
+        });
+        mock.disconnect_all();
+        cx.run_until_parked();
+        mock.play_all();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.link(), &Link::Live);
+            assert_eq!(live(state), Vec::new());
+            assert_eq!(state.messages().len(), 33);
+        });
+    }
+
+    #[gpui::test]
+    fn a_post_whose_run_ended_offline_leaves_no_queued_card(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        state.update(cx, |state, cx| {
+            state.send("Chanterelles?".to_string(), cx).expect("queued")
+        });
+        cx.run_until_parked();
+        mock.pump_control();
+        for _ in 0..2 {
+            mock.step();
+        }
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(live(state), vec![(None, v3::RunState::Queued)])
+        });
+        mock.disconnect_all();
+        cx.run_until_parked();
+        mock.play_all();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.link(), &Link::Live);
+            assert_eq!(live(state), Vec::new());
+        });
+    }
+
+    fn newest_message(state: &Entity<AppState>, cx: &mut TestAppContext) -> MessageId {
+        state.read_with(cx, |state, _cx| {
+            state.messages().last().expect("the page has messages").id
+        })
+    }
+
+    fn chain_frame(seq: i64, chain: v3::Chain) -> v3::Frame {
+        v3::Frame::ChainUpdated(v3::ChainUpdated {
+            seq: v3::Seq(seq),
+            chain: v3::Chain {
+                seq: v3::Seq(seq),
+                ..chain
+            },
+        })
+    }
+
+    fn closed(chain: v3::Chain) -> v3::Chain {
+        v3::Chain {
+            state: v3::ChainState::Closed,
+            ..chain
+        }
+    }
+
+    #[gpui::test]
+    fn a_chain_stays_under_its_message_until_it_closes(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let anchor = newest_message(&state, cx);
+        mock.update_chain(kitchen_chain(anchor));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            let chain = state
+                .chain_under(anchor)
+                .expect("the line is under its message");
+            assert_eq!(chain.key, crate::chain::ChainKey(429));
+            assert_eq!(chain.steps.len(), 3);
+            assert!(state.has_open_chain());
+        });
+        mock.update_chain(closed(kitchen_chain(anchor)));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.chain_under(anchor), None);
+            assert!(!state.has_open_chain());
+        });
+    }
+
+    #[gpui::test]
+    fn an_older_copy_of_a_chain_changes_nothing(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let anchor = newest_message(&state, cx);
+        let head = mock.head().0;
+        let mut answered = kitchen_chain(anchor);
+        answered.steps[2].state = v3::StepState::Done;
+        answered.steps[2].outcome = Some(v3::StepOutcome::Answered);
+        state.update(cx, |state, cx| {
+            state.apply(chain_frame(head + 5, answered), cx);
+            state.apply(chain_frame(head + 3, kitchen_chain(anchor)), cx);
+            let chain = state.chain_under(anchor).expect("the newer copy stays");
+            assert_eq!(chain.steps[2].state, crate::chain::StepState::Answered);
+            state.apply(chain_frame(head + 4, closed(kitchen_chain(anchor))), cx);
+            assert!(state.chain_under(anchor).is_some());
+            state.apply(chain_frame(head + 6, closed(kitchen_chain(anchor))), cx);
+            assert_eq!(state.chain_under(anchor), None);
+            state.apply(chain_frame(head + 7, kitchen_chain(anchor)), cx);
+            assert!(
+                state.chain_under(anchor).is_some(),
+                "a closed chain may open again"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_newest_page_replaces_the_chains_of_its_channel(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let general = ChannelId(1);
+        let home = channel_named(&state, cx, "Smart Home");
+        let anchor = newest_message(&state, cx);
+        let head = mock.head().0;
+        state.update(cx, |state, cx| {
+            state.apply(chain_frame(head + 1, kitchen_chain(anchor)), cx)
+        });
+        state.read_with(cx, |state, _cx| assert!(state.has_open_chain()));
+        state.update(cx, |state, cx| state.select(home, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(
+                !state.has_open_chain(),
+                "a chain of another channel is not drawn here"
+            )
+        });
+        state.update(cx, |state, cx| state.select(general, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                state.chain_under(anchor),
+                None,
+                "the page does not hold the chain, so it is gone"
+            )
+        });
+        mock.update_chain(kitchen_chain(anchor));
+        state.update(cx, |state, cx| state.select(home, cx));
+        state.update(cx, |state, cx| state.select(general, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(state.chain_under(anchor).is_some())
+        });
+    }
+
+    #[gpui::test]
+    fn an_archived_agent_is_not_offered_or_counted(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let general = channel_named(&state, cx, "General");
+        state.update(cx, |state, _cx| {
+            for agent in &mut state.directory {
+                if agent.id == WireAgent(3) {
+                    agent.archived_at = Some(time::macros::datetime!(2026-12-03 12:00 UTC));
+                }
+            }
+            state.refresh_agents();
+        });
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.wired_agents(general), 1);
+            let mut offered = Vec::new();
+            for mention in state.mention_candidates("") {
+                offered.push(mention.ident);
+            }
+            assert!(!offered.contains(&"magnet_feed".to_string()), "{offered:?}");
+            let mut kept = false;
+            for agent in state.agents() {
+                if agent.id == AgentId(3) {
+                    kept = agent.status == AgentStatus::Archived;
+                }
+            }
+            assert!(kept, "kept for the history, marked archived");
         });
     }
 

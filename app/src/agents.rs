@@ -1,11 +1,14 @@
+use std::rc::Rc;
+
 use gpui::{
-    Context, Div, Entity, FontWeight, Hsla, IntoElement, Render, SharedString, Subscription,
+    App, Context, Div, Entity, FontWeight, Hsla, IntoElement, Render, SharedString, Subscription,
     Window, div, prelude::*, px,
 };
 use tuclaw_core::model::{Agent, AgentId, AgentStatus};
 
+use crate::agent_settings::Archiving;
 use crate::card::{self, CardActions, with_card};
-use crate::control::{AvatarSize, Face, avatar, button};
+use crate::control::{AvatarSize, Face, Size, Tone, action, avatar, button};
 use crate::icon::{Glyph, icon};
 use crate::people::People;
 use crate::state::AppState;
@@ -28,6 +31,7 @@ pub struct AgentCard {
 pub enum Status {
     Idle,
     Busy(SharedString),
+    Archived,
 }
 
 impl AgentsView {
@@ -44,23 +48,22 @@ impl Render for AgentsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let people = state.people();
-        let cards = agent_cards(&people);
-        let actions = card::actions(&self.state);
-        let total = cards.len();
-        let mut busy = 0;
-        for AgentCard {
-            agent: _,
-            name: _,
-            face: _,
-            role: _,
-            status,
-        } in &cards
-        {
-            match status {
-                Status::Busy(_) => busy += 1,
-                Status::Idle => {}
+        let mut cards = Vec::new();
+        let mut archived = Vec::new();
+        for card in agent_cards(&people) {
+            match card.status {
+                Status::Archived => archived.push(card),
+                Status::Idle => cards.push(card),
+                Status::Busy(_) => cards.push(card),
             }
         }
+        let actions = card::actions(&self.state);
+        let restorer = self.state.clone();
+        let on_unarchive: OnUnarchive = Rc::new(move |agent, _window, cx| {
+            restorer.update(cx, |state, cx| {
+                state.archive_agent(agent, Archiving::Unarchive, cx)
+            });
+        });
         let mut list = div()
             .id("agents-list")
             .flex()
@@ -74,12 +77,24 @@ impl Render for AgentsView {
         for card in cards {
             list = list.child(card_element(card, &people, &actions));
         }
+        if !archived.is_empty() {
+            list = list.child(
+                div()
+                    .pt(px(10.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_label())
+                    .child("Archived"),
+            );
+            for card in archived {
+                list = list.child(archived_element(card, on_unarchive.clone()));
+            }
+        }
         div()
             .flex()
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(header(total, busy))
             .child(list)
     }
 }
@@ -104,6 +119,7 @@ pub fn agent_cards(people: &People) -> Vec<AgentCard> {
         let status = match status {
             AgentStatus::Idle => Status::Idle,
             AgentStatus::Busy(task) => Status::Busy(SharedString::from(task.clone())),
+            AgentStatus::Archived => Status::Archived,
         };
         cards.push(AgentCard {
             agent: *id,
@@ -120,28 +136,27 @@ pub fn agent_cards(people: &People) -> Vec<AgentCard> {
     cards
 }
 
-fn header(total: usize, busy: usize) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(52.))
-        .px(px(14.))
-        .border_b_1()
-        .border_color(theme::hairline())
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::BOLD)
-                .child("Agents"),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_label())
-                .child(format!("{total} connected · {busy} busy")),
-        )
+pub fn summary(people: &People) -> String {
+    let mut total = 0;
+    let mut busy = 0;
+    for AgentCard {
+        agent: _,
+        name: _,
+        face: _,
+        role: _,
+        status,
+    } in agent_cards(people)
+    {
+        match status {
+            Status::Busy(_) => {
+                total += 1;
+                busy += 1;
+            }
+            Status::Idle => total += 1,
+            Status::Archived => {}
+        }
+    }
+    format!("{total} connected · {busy} busy")
 }
 
 fn card_element(card: AgentCard, people: &People, actions: &CardActions) -> impl IntoElement {
@@ -204,12 +219,70 @@ fn card_element(card: AgentCard, people: &People, actions: &CardActions) -> impl
         )
 }
 
+type OnUnarchive = Rc<dyn Fn(AgentId, &mut Window, &mut App)>;
+
+fn archived_element(card: AgentCard, on_unarchive: OnUnarchive) -> impl IntoElement {
+    let AgentCard {
+        agent,
+        name,
+        face,
+        role,
+        status: _,
+    } = card;
+    let AgentId(raw) = agent;
+    div()
+        .debug_selector(move || format!("agents-archived-{raw}"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(theme::hairline())
+        .child(avatar(face, AvatarSize::Row))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(theme::text_secondary())
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child(role),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            action(
+                format!("agents-unarchive-{raw}"),
+                Tone::Outline,
+                Size::Medium,
+            )
+            .accessibility_label(format!("Unarchive {name}"))
+            .on_click(move |_event, window, cx| on_unarchive(agent, window, cx))
+            .child("Unarchive"),
+        )
+}
+
 fn status_element(status: Status) -> Div {
     match status {
         Status::Idle => status_frame(theme::text_muted(), theme::text_label(), FontWeight::NORMAL)
             .child(SharedString::new_static("Idle")),
         Status::Busy(task) => {
             status_frame(theme::accent(), theme::accent(), FontWeight::SEMIBOLD).child(task)
+        }
+        Status::Archived => {
+            status_frame(theme::text_muted(), theme::text_muted(), FontWeight::NORMAL)
+                .child(SharedString::new_static("Archived"))
         }
     }
 }
@@ -233,6 +306,7 @@ mod tests {
     use tuclaw_core::model::{Agent, AgentId, AgentStatus};
 
     use super::{AgentCard, AgentsView, Status, agent_cards};
+    use crate::agent_settings::Archiving;
     use crate::people::{Gallery, Me, People};
     use crate::shell::Shell;
     use crate::state::{Segment, View};
@@ -283,6 +357,33 @@ mod tests {
                 Status::Busy(SharedString::new_static("in #Magnet Feed")),
                 Status::Idle,
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn an_archived_agent_leaves_the_list_and_comes_back_with_unarchive(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        state.update(cx, |state, cx| {
+            state.archive_agent(AgentId(4), Archiving::Archive, cx);
+            state.activate_segment(Segment::Agents, cx);
+        });
+        let built = state.clone();
+        let (_shell, cx) = cx.add_window_view(move |window, cx| Shell::new(built, window, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("agents-settings-4").is_none(),
+            "not in the list"
+        );
+        let unarchive = cx
+            .debug_bounds("agents-unarchive-4")
+            .expect("shown apart with Unarchive");
+        assert!(cx.debug_bounds("agents-archived-4").is_some());
+        cx.simulate_click(unarchive.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agents-archived-4").is_none());
+        assert!(
+            cx.debug_bounds("agents-settings-4").is_some(),
+            "back in the list"
         );
     }
 
@@ -384,15 +485,13 @@ mod tests {
             .debug_bounds("sidebar-agents")
             .expect("the agents row is drawn");
         cx.simulate_click(agents.center(), Modifiers::default());
-        state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Agents)
-        });
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Agents));
         let channel = cx
             .debug_bounds("sidebar-row-Smart Home")
             .expect("the Smart Home row is drawn");
         cx.simulate_click(channel.center(), Modifiers::default());
         state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Channel)
+            assert_eq!(state.view(), View::Conversation)
         });
     }
 }

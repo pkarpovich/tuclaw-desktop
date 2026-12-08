@@ -1,8 +1,8 @@
+# v3 client contract (step C)
 
-Acceptance scenario this contract must carry: a conversation in an existing Telegram topic, from the desktop, without Telegram limits - plain Markdown in and out, real token streaming, the run visible step by step (text segments, tool calls with input and result, background tasks), the final answer without the `<details>Thinking` fold. A desktop message is not echoed to Telegram; the agent's answer is mirrored there as today.
+Frozen 2026-10-03 between the C1 (daemon, repo tuclaw) and C2 (desktop, this repo) authors; a verbatim copy of tuclaw's `docs/plans/20261003-v3-client-contract.md`. The two copies are kept identical. Decisions here need both authors' agreement; anything we cannot agree on goes to Pavel as an open question. Both plans cite this file as the single source; the C2 mock speaks exactly this contract.
 
-## Transport and auth
-
+Source: tuclaw's `docs/plans/20261002-v2-architecture-proposal.md` S4, cut down to step C (rollout row C: `/api/v3` + event socket + bearer auth, the desktop goes online, Pavel's acceptance scenario lands). Everything S4 lists that needs step D machinery (new channels and DMs, threads, cards, dialogs, attachments, read state) is out of v3.0 and listed at the end.
 
 Acceptance scenario this contract must carry: a conversation in an existing Telegram topic, from the desktop, without Telegram limits - plain Markdown in and out, real token streaming, the run visible step by step (text segments, tool calls with input and result, background tasks), the final answer without the `<details>Thinking` fold. A desktop message is not echoed to Telegram; the agent's answer is mirrored there as today.
 
@@ -10,7 +10,7 @@ Acceptance scenario this contract must carry: a conversation in an existing Tele
 
 - Base: `http://<daemon>:9090/api/v3` (the existing `TUCLAW_HTTP_ADDR` server), event socket `ws://<daemon>:9090/api/v3/events`. LAN and Tailscale only.
 - `/api/v3` is always mounted and open to the LAN and Tailscale (decided by Pavel 2026-10-04: no token for now; Authelia may front it later). The daemon keeps one optional knob, `TUCLAW_CLIENT_TOKEN`: when it is set, every v3 request, REST and WebSocket upgrade, must carry `Authorization: Bearer <token>` and a missing or wrong header is `401`; when it is unset, no header is needed and any `Authorization` header is ignored. A client sends the bearer when it has a token configured, and learns the mode from `hello.capabilities.auth`.
-- `/health`, `/api/v1`, `/api/v2` and the mini-app stay as they are, unauthenticated, for one release.
+- `/health` stays as it is, unauthenticated. `/api/v1`, `/api/v2` and the mini-app were removed on 2026-11-28.
 
 ## Conventions
 
@@ -43,6 +43,7 @@ The sidebar. Every surface the daemon knows (today: Telegram topics), ordered by
 - `kind` is `channel` for every surface in v3.0 (B1's `surfaces.kind`, `DEFAULT 'channel'`; `dm` arrives with step D).
 - `role`: `lead` = `engage_mode=default`, `mention` = `engage_mode=mention`; `listens` = `ignored_message_policy=accumulate`.
 - `live_run` is present when an agent is running a turn whose run is stamped with this surface, else absent.
+- A surface may have no Telegram binding (`bindings: []`, `lead_agent_id` possibly `null`): it works like any other surface, its name is its own display name, and nothing on it is mirrored to Telegram.
 
 ### `GET /agents`
 
@@ -104,7 +105,8 @@ One page, oldest first inside the page; without `before` it is the newest page. 
 
 - Routes exactly like a Telegram message on that surface: `addressed_agent_id` (a mention) wins, else sticky, else the lead. An `addressed_agent_id` not wired on the surface is not an error: it routes the way Telegram routes a tag of a bot that is not in the topic, and the `202`'s `agent_id` names the agent actually woken. The user row is written with `channel` origin `desktop` and is NOT mirrored to Telegram (`mirror = agent_only`); the answer is.
 - `client_message_id` (UUID chosen by the client, required) makes the post idempotent: a retry with the same id returns the first result instead of a second message, and the id is echoed on the message (above). The id is unique across all surfaces: posting an id already used on a DIFFERENT surface answers `409 conflict`.
-- `202 {"message_id": 9193, "input_id": 42, "agent_id": 1}`. `input_id` `null` means the message was stored but not queued: the daemon posted an error notice on the surface (as it does for a Telegram message), or it restarted before queuing. `agent_id` is `null` in that case too. A retry with the same `client_message_id` returns the same answer and queues nothing; to try again the client posts again with a NEW `client_message_id`. The reply arrives on the event socket: `message.created` for the user row, then the run's events.
+- `202 {"message_id": 9193, "input_id": 42, "agent_id": 1}`. The `202` comes as soon as the input is queued; a cold agent start no longer delays it. `input_id` `null` means only that the surface has no agent to answer (see the next bullet); `agent_id` is `null` then too. A post whose wake input cannot be inserted stores nothing and answers `503 unavailable` (v3.15). A non-null `input_id` does not promise a run: if the agent's container then fails to start, the daemon cancels the input and posts the same error notice (a `message.created` of kind `notice` with `author.kind` `system`, no `run_id` and `author.agent_id` equal to the `202`'s `agent_id` - a command reply such as `/model` has agent 0), so a client ends its "queued" state on that notice or on `run.started`, whichever comes first. One failed start fails every queued post of that agent at once, one notice each; the wire carries no `input_id` on the message, so a client with several queued posts to one agent ends them all on the first such notice. A message sent while its agent is dreaming is answered after the dream when the dream ends within 10 minutes; a longer dream fails it with the same notice. A retry with the same `client_message_id` returns the same answer and queues nothing; to try again the client posts again with a NEW `client_message_id`. The reply arrives on the event socket: `message.created` for the user row, then the run's events.
+- A surface with no agent to answer (no lead and no Telegram topic to provision one for) still stores the message and answers `202` with `input_id: null` and `agent_id: null`; the daemon posts a system `notice` on the surface (`author.agent_id` 0): "This channel has no agent yet. Add an agent to the channel to get an answer."
 - While the woken agent already has a live run, the input waits behind it as today (held). Steering into the live run is decided in the C1 plan, not here; the client contract does not change either way.
 
 ### `GET /runs/{id}`
@@ -266,7 +268,7 @@ Agreed 2026-10-04 with the desktop (Pavel's asks: his own profile, the mini-app'
 Agreed 2026-10-04 with the desktop (its Talk button records a voice message).
 
 - `POST /surfaces/{id}/voice` takes the raw recording as the body.
-  - `Content-Type` is `audio/mp4` (AAC, `.m4a`) or `audio/ogg` (Opus), the two formats the transcription is proven on. Anything else = `400`.
+  - `Content-Type` is `audio/mp4` (AAC, `.m4a`), `audio/ogg` (Opus) or, since v3.17, `audio/wav` (PCM). Anything else = `400`.
   - The header `X-Client-Message-Id: <uuid>` is required and makes the post idempotent exactly like a text post.
   - An optional `?addressed_agent_id=` routes it like a mention.
 - The daemon then does what it does for a Telegram voice message:
@@ -275,7 +277,7 @@ Agreed 2026-10-04 with the desktop (its Talk button records a voice message).
   - posts the transcript through `message.inbound{is_voice: true}`, with the recording as the message's `voice` attachment.
 
   The message arrives like a Telegram voice: the text is the transcript with the `[Voice message]` header, plus the attachment (`duration_ms` is `null`; the daemon does not parse the recording).
-- The call blocks until the transcript exists and the message is posted, then answers `202 {message_id, input_id, agent_id}` like a text post.
+- The call blocks until the transcript exists and the message is posted, then answers `202 {message_id, input_id, agent_id}` like a text post (`input_id` has the same meaning, including a start failure arriving later as a notice). The same holds for `POST /api/v3/messages/{id}/reply`.
 - A failed or empty transcription = `502` with the code `transcription_failed` and no message stored. A retry with the same id transcribes again, while a retry after a `202` answers with the first ids.
 - An empty body = `400`. A body over 20 MiB = `413` with the code `too_large`. The duration cap (10 minutes) belongs to the client.
 - An unknown surface = `404`.
@@ -312,7 +314,6 @@ Agreed 2026-10-05 with the desktop (Pavel's asks: groups with a title and an emo
 
   It answers `200` with the surface. An unknown surface or group = `404`, a bad field = `400`.
 - **`PUT /surfaces/order`** takes `[{"id", "group_id" (null = ungrouped), "sort_order"}]` for drag and drop and answers `200` with the full `GET /surfaces` list.
-  - The position is the same order `/api/v1` (the Watch) and the mini-app read.
   - An empty list or an entry without an id = `400`. An unknown surface or group = `404`, and then nothing is changed.
 - **Groups.**
   - `GET /groups` returns `[{"id", "name", "emoji" (null), "sort_order"}]` in order.
@@ -321,7 +322,7 @@ Agreed 2026-10-05 with the desktop (Pavel's asks: groups with a title and an emo
   - `DELETE /groups/{id}` answers `204`; its surfaces become ungrouped.
   - A name is 1 to 64 characters and an emoji at most 8.
 - **Events (persisted).**
-  - `surface.updated {surface}` carries the whole surface as `GET /surfaces` shows it now. It is sent for every surface a rename, archive, regroup, reorder or group deletion changed.
+  - `surface.updated {surface}` carries the whole surface as `GET /surfaces` shows it now. It is sent for every surface a rename, archive, regroup, reorder or group deletion changed, for a surface created on any channel (a client that does not know its id adds it), and for a surface whose agents, lead or channel name changed.
   - `groups.changed {groups}` carries the whole group list.
 
   Both are read at send time, so a replay shows the current state. A deleted surface's update is skipped.
@@ -394,7 +395,8 @@ Agreed 2026-10-07 with the watch app. The daemon pushes an alert to every regist
     "aps": {
       "alert": {"title": "General", "subtitle": "magnet_feed", "body": "the message text"},
       "sound": "default",
-      "thread-id": "surface-10"
+      "thread-id": "surface-10",
+      "mutable-content": 1
     },
     "surface_id": 10,
     "message_id": 1234,
@@ -443,3 +445,191 @@ Agreed 2026-10-08 after the desktop shipped without a way to reply to a message.
 
 - **`POST /api/v3/surfaces/{id}/messages`** takes an optional `reply_to_message_id`. The message it names must be on the same surface; an unknown message, one on another surface, or an id that is not positive is `400`, with nothing stored. The stored message carries it as its `reply_to_message_id`, and the agent's prompt names it (`[reply to msg:N]`).
 - **`POST /api/v3/surfaces/{id}/voice`** takes the same reply-to as a query parameter, `?reply_to_message_id=N`, beside `addressed_agent_id`. A malformed one is `400` before the upload is read, and one naming a message of another surface is `400` after transcription, with nothing stored.
+
+## v3.14 additions: channels created by clients, tasks moved between channels
+
+Agreed 2026-10-11 (agent channels). A channel is a surface with no Telegram binding. No channel is ever deleted, by anyone; archiving (`archived_at`, v3.7) is the only way to put one away, and an archived channel is still answered. The user is implicitly in every channel. Only a channel's lead manages it (invite, remove, group, archive) when an agent does it; a client may do all of it through the existing v3.3 and v3.7 routes.
+
+- **`POST /api/v3/surfaces`** `{name, lead_agent_id, agents?: [{agent_id, listens?}], group_id?, client_request_id?}` creates a channel. `name` is trimmed, 1 to 80 runes. The lead is wired `default` and listens; each member is wired `mention`, `listens` defaulting to `true`. The new channel lands at the bottom of the sidebar order. `201` with the surface exactly as `GET /api/v3/surfaces` shows it (`kind: channel`, `bindings: []`); fixture `testdata/v3/surface_created.json` (`last_message_at` null, `unread` 0, `unread_replies` 0). `400 invalid_request`: missing or empty name, missing lead, a member listed twice or equal to the lead, a `client_request_id` that is not a UUID. `404 not_found`: an unknown agent or group. The socket delivers `surface.updated` (and `groups.changed` is not involved: the route never creates a group).
+- **Idempotency.** A channel can never be deleted, so a double tap must not leave a duplicate: a known `client_request_id` answers `200` with the existing surface and creates nothing; of two concurrent requests with the same id the loser answers `200` with the winner's surface.
+- **`PATCH /api/v3/tasks/{id}`** `{surface_id}` moves a scheduled task to another channel and answers the task as `GET /api/v3/tasks/{id}`. `404` for an unknown task or surface; `409 conflict` when the task's agent is not wired in that channel or a run of the task is in progress. The task keeps its agent and its schedule.
+
+## v3.15 additions: a message and its wake are stored together
+
+Agreed 2026-10-13. The daemon writes the user message and its wake input in one transaction, so either both exist or neither does.
+
+- **`POST /api/v3/surfaces/{id}/messages`**: a post whose wake input cannot be queued stores nothing (no message, attachment, channel ref or context for listening agents) and answers `503 unavailable`. The daemon posts its error notice on the surface. A retry with the same `client_message_id` is safe, since nothing was stored. `input_id: null` with `agent_id: null` now means only a surface with no agent to answer.
+- **`POST /api/v3/surfaces/{id}/voice`** and **`POST /api/v3/messages/{id}/reply`** go through the same path and answer the same way.
+- **Telegram**: a failed `/commit` keeps its buffer, and the next `/commit` stores the message exactly once.
+
+## v3.16 additions: a message joins the running turn
+
+Agreed 2026-11-19. A user message sent in a channel while the agent is working on a turn a user message of the same channel opened may be read by the agent in that same turn, after its current tool call. One answer then covers both messages.
+
+- **New frame `input.claimed`** (persisted, `seq`, `surface_id` and `run_id` in the envelope): `payload {input_id}`. It means the message that posted `input_id` was taken into the run named by `run_id`. There will be no `run.started` for that input, and the run's `run.started.input_ids` does not list it. Fixture `testdata/v3/frames/input_claimed.json`. `hello.capabilities.events` lists `input.claimed`.
+- A client ends the "queued" state of the message that posted the input when it sees the frame, and shows the run's steps and answer for it.
+- The run still has one answer. It replies to the first question of the run (`reply_to_message_id` of the opening message), as before.
+- A message that arrives too late to be absorbed (the agent is already writing its final text) starts the next turn as before, with its own `run.started`. A message of another channel, or sent while a scheduled, a2a or other non-user run is live, waits for the end of the run as before.
+
+## v3.17 additions: WAV voice messages
+
+Added 2026-11-27 for a client that records uncompressed audio and has no encoder (a microphone device that sends 16 kHz, 16-bit, mono PCM).
+
+- `POST /surfaces/{id}/voice` also takes `Content-Type: audio/wav`: a RIFF/WAVE file with PCM samples. Everything else about the route is as in v3.5.
+- The recording is stored as it was sent. The message's `voice` attachment has `mime: "audio/wav"`, and `GET /attachments/{id}` streams it with that content type, so a client that plays voice originals must play WAV.
+- The 20 MiB cap is unchanged. At 16 kHz, 16-bit, mono it is about 10 minutes of audio.
+- Additive: a client that sends `audio/mp4` or `audio/ogg` sees no change. No new fixture.
+
+## v3.18 additions: open chains
+
+Agreed 2026-12-01 with the desktop. A chain is a piece of work that one message started and that more than one agent takes part in: the user asks an agent, the agent asks other agents, they answer. A client shows one line under the message that started the chain while the chain is open, and the line opens into the list of steps.
+
+**The `chain` object.** The server always sends it whole.
+
+```json
+{
+  "id": 429,
+  "surface_id": 1,
+  "message_id": 15268,
+  "kind": "user",
+  "state": "open",
+  "seq": 48211,
+  "created_at": "2026-11-30T11:15:40Z",
+  "finished_at": null,
+  "steps": [
+    {"id": 429, "parent_id": null, "kind": "user", "agent_id": 1, "customer_agent_id": null,
+     "surface_id": 1, "question_message_id": 15268, "state": "waiting", "outcome": null,
+     "created_at": "2026-11-30T11:15:40Z", "finished_at": null},
+    {"id": 430, "parent_id": 429, "kind": "agent", "agent_id": 3, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15270, "state": "done", "outcome": "answered",
+     "created_at": "2026-11-30T11:15:47Z", "finished_at": "2026-11-30T11:15:57Z"},
+    {"id": 432, "parent_id": 429, "kind": "agent", "agent_id": 10, "customer_agent_id": 1,
+     "surface_id": 36, "question_message_id": 15274, "state": "open", "outcome": null,
+     "created_at": "2026-11-30T11:16:02Z", "finished_at": null}
+  ]
+}
+```
+
+- `id` is the id of the chain and of its first step. It never changes.
+- `kind`: `user` (a user message started it) or `task` (a scheduled task did).
+- `surface_id` and `message_id` say where the line goes: the message that started the chain and its channel. For `user` it is the user's message. For `task` it is the first question the task's agent posted to another agent. `message_id` is `null` when that message is gone; a client then draws nothing.
+- `state`: `open` while any step is `open` or `waiting`, else `closed`. The first step may be `done` while the chain is `open`. A closed chain may open again (an agent made a promise after its answer): the same `id`, `state: "open"`, a larger `seq`.
+- `seq` is the `seq` of the newest `chain.updated` event of this chain. A client keeps, for one chain id, the object with the larger `seq`.
+- `steps` is a flat list in the order the steps began, the first step included. A client builds the tree from `parent_id`. A step is one agent's part of the work: the server joins the turns of one agent in its line into one step, so a client never sees the same agent twice in a row on one path.
+- A step: `id` (stable for the life of the chain), `parent_id` (`null` for the first step), `kind` (`user`, `task` or `agent`: what the step answers), `agent_id` (the agent that does the work), `customer_agent_id` (the agent it answers; `null` when it answers the user or a task), `surface_id` (the channel the step runs in, which may differ from the chain's), `question_message_id` (the message that asked for the step, or `null`), `state` (`open`: the agent has work to do; `waiting`: it waits for the steps under it; `done`, `failed`, `cancelled`), `outcome` (for `done` only: `answered` or `silent`, the agent had nothing to add; `null` otherwise), `created_at`, `finished_at` (`null` until the step ends).
+- A step exists from the moment its question is asked. An agent that will be asked later is not in the list.
+- A client computes every duration itself from `created_at`, `finished_at` and its own clock.
+- A client must accept an unknown `kind`, `state` or `outcome`.
+
+**Where a client gets it.**
+
+- `GET /surfaces/{id}/messages` without `before` carries `chains`: every open chain whose `surface_id` is this surface, whether or not its message is on the page. It is the whole set: a client replaces the chains it holds for the surface with it. A page with `before` has no `chains` field. In a page `seq` is the newest event of that chain at the time the page was built.
+- **New frame `chain.updated`** (persisted, `seq` and `surface_id` in the envelope, no `run_id`): `payload {chain}`. The server sends it when a step is added to a chain and when a step changes its state. The last frame of a chain has `state: "closed"`, and a client then removes the line. The object is built when the frame is sent, so a frame replayed after `since` carries the chain as it is now. `hello.capabilities.events` lists `chain.updated`.
+- A chain begins when its first step gets a second one. A message that one agent answers alone has no chain and sends no frame.
+
+Fixtures: `testdata/v3/frames/chain_updated.json`, `testdata/v3/messages_page_chains.json`; `messages_page.json` and `messages_page_voice.json` gain `"chains": []`.
+
+Additive: a client that ignores the field and the frame sees no change.
+
+## v3.19 additions: images and files on a message
+
+Agreed 2026-12-01 with the desktop. A client sends a message with images and files; the agent that answers can read them.
+
+**Sending.** `POST /surfaces/{id}/messages` also takes `Content-Type: multipart/form-data`:
+
+- one part named `message`: the JSON body of the plain post (`text`, `client_message_id`, `addressed_agent_id`, `reply_to_message_id`);
+- 1 to 10 parts named `file`: the bytes, with an optional `filename` and an optional `Content-Type`.
+
+`text` may be empty when the request has a file. The answer is the `202` of the plain post, and the post is idempotent in the same way: a retry with the same `client_message_id` answers with the first ids and stores nothing again. The message, its attachments and its wake are stored together or not at all.
+
+Errors, each with a `message` a client can show: `400 invalid_request` for a request with no `message` part, a `message` part that is not the JSON object, an empty file, more than 10 files, or no text and no file; `413 too_large` for a file over 20 MiB.
+
+**Reading.** An entry of a message's `attachments` is now
+
+```json
+{"id": 2114, "kind": "image", "mime": "image/png", "size_bytes": 482113, "duration_ms": null,
+ "name": "Screenshot 2026-12-01.png", "width": 2880, "height": 1800}
+```
+
+- `kind`: `voice`, `image` or `file`. The server decides it from the bytes: PNG, JPEG, GIF and WebP are `image`, everything else is `file`. A client must accept an unknown kind.
+- `mime`: for an image, what the bytes are. For a file, the part's `Content-Type` when it was sent, else what the server found, else `application/octet-stream`.
+- `name`: the part's file name, or `null` (a voice message has none, and a client may send a file without one).
+- `width`, `height`: an image's size in pixels, or `null` when the server could not read it (WebP, a damaged image) and for the other kinds.
+- The three new fields are present on every attachment, `null` where they do not apply.
+- `attachments` with `image` and `file` may stand on a message of any author. In this version only user messages carry them.
+- `message.text` holds what the user typed and nothing about the attachments.
+
+`GET /attachments/{id}` serves an image or a file as it serves a voice original, `Range` included, and adds `Content-Disposition: inline; filename="..."` when the attachment has a name.
+
+Fixtures: `testdata/v3/post_message_files.txt` (a multipart request), `testdata/v3/messages_page_files.json`, `testdata/v3/frames/message_created_files.json`; the fixtures that show a voice attachment gain `"name": null, "width": null, "height": null`.
+
+Additive for a client that sends no files. A client that reads `attachments` sees three more keys.
+
+## v3.20 additions: what moves the read cursor, and late pushes
+
+Agreed 2026-12-03 with the desktop; Pavel agreed to the whole of it. The desktop marked messages read that nobody looked at (31% of the agents' messages since 2026-11-19 were read less than 3 s after they arrived), and the watch rang for messages the user was reading on the desktop (38% of the pushes of the 14 days before). The desktop changes how it reads; the server changes two things.
+
+**A post moves the cursor.** The user's own message moves the read cursor of its surface to itself, in the transaction that stores it, with one `surface.read` event, as `POST /surfaces/{id}/read` with that message would. The user wrote it looking at the channel, so the messages above it were seen.
+
+- It applies to `POST /surfaces/{id}/messages` (JSON and multipart) and `POST /messages/{id}/reply`.
+- It does not apply to `POST /surfaces/{id}/voice`: a voice message also comes from a device with no screen.
+- A message from Telegram moves nothing, as in v3.6.
+- The cursor still moves forward only. The marked-unread flag is cleared, as by any read.
+- This replaces "Posting does not move the cursor" in v3.6 for the posts above.
+
+**A push waits.** The server sends a push for a message 45 s after the message was stored, and sends none when the read cursor of the message's surface has reached the message by then. A message the user reads on the desktop within 45 s rings nothing on the watch. The cost: when the user is away, the watch rings 45 s later than before.
+
+- The wait is held in memory. A push whose wait a daemon restart interrupts is not sent.
+- Everything else about pushes is as in v3.11.
+
+No new field, frame or fixture. A client sees the cursor move through the `surface.read` frame it already handles.
+
+## v3.21 additions: archived agents
+
+Agreed 2026-12-03 with Pavel. An agent that is no longer needed is archived: it stays in the database with its history, its wiring and its tasks, but it receives nothing and other agents do not see it. Unarchiving brings it back as it was, except that its tasks stay paused.
+
+**Reading.** Every agent in `GET /agents` gains `archived_at`: the time it was archived, or `null`. The list still holds every agent, because a client names and pictures the authors of old messages from it. A client hides the archived ones from its agent page, its counts and its `@` suggestions, shows them apart and offers Unarchive there.
+
+A surface's `agents[]` in `GET /surfaces` keeps an archived agent's wiring, so Unarchive brings the agent back where it was. A client takes the flag from `GET /agents`.
+
+**Writing.** `PATCH /agents/{id}` takes `"archived": true|false` beside `description` and `model` (v3.3). It answers `200` with the agent in the `GET /agents` shape.
+
+- Archiving an agent that is the lead of a surface where other agents are wired = `409 conflict`, with a message that names the surface. Make another agent the lead first (`PUT /surfaces/{sid}/agents/{aid}` with `role: lead`), then archive.
+- Archiving an agent that is the only agent of a surface archives that surface too, in the same transaction (`archived_at` on the surface, v3.7). A client warns before it sends the request; it can tell the case from `GET /surfaces` (the agent is the surface's only entry in `agents[]`).
+- Archiving an agent that is working (it has a live run or a message it has not taken yet) = `409 conflict`: try again when it is idle.
+- Archiving pauses the agent's `active` tasks. Unarchiving leaves them paused.
+- Archiving an archived agent, or unarchiving an active one, changes nothing and answers `200`.
+- Unarchiving does not unarchive any surface.
+- The surfaces that change send `surface.updated` frames. There is no frame for the agent: a client refetches `GET /agents` after its write, as in v3.3.
+
+**What an archived agent receives.** Nothing.
+
+- A message that addresses it (`addressed_agent_id`, a mention) is stored. A client does not offer an archived agent in its `@` suggestions, but a message that names one anyway is stored, wakes no agent and gets a `notice` in the surface: `@<ident> is archived.` The post answers `202` with `input_id: null` and `agent_id: null`, as for a surface with no agent (v3.15).
+- A message with no address in a surface whose lead is archived cannot happen: the lead cannot be archived while other agents are wired, and a surface whose only agent is archived is archived with it. If one arrives in such an archived surface, it gets the same notice.
+- Another agent cannot ask it (`send_to_agent` answers the tool error `send_to_agent failed: @<ident> is archived`), and it is not in any agent's roster or channel list.
+- The nightly dream skips it.
+
+Fixture: `testdata/v3/agents.json` gains `"archived_at": null` on each agent and one archived agent.
+
+Additive for a client that ignores the field, except that a post addressed to an archived agent now gets the notice and no answer.
+
+## v3.22 additions: a reply addresses the agent it replies to
+
+Agreed 2026-12-03 with Pavel. A reply to an agent's message reaches that agent, as a reply to an agent's bot does in Telegram. Before, a reply only quoted the message, and with no `addressed_agent_id` the surface's lead answered.
+
+- A post (`POST /surfaces/{id}/messages`, `POST /surfaces/{id}/voice`) with a `reply_to_message_id` that names a message an agent wrote, and with no `addressed_agent_id`, is addressed to that agent: it routes like a mention of the author (v3.0), and the stored message carries the author as its `addressed_agent_id`.
+- An explicit `addressed_agent_id` still wins.
+- A reply to a user message or to a notice the daemon wrote addresses nobody, as before.
+- A reply to the lead's message, or to an agent not wired in the surface, goes to the lead, as a mention of such an agent does.
+
+No new field, frame or fixture. A client no longer needs to set `addressed_agent_id` for a reply.
+
+## v3.23 additions: a push wakes the iPhone's notification extension
+
+Agreed 2026-12-06 with Pavel and the iPhone app. The iPhone app stores the channel list and recent messages on the device, and its Notification Service Extension fetches a pushed channel's newest messages into that store before the alert is shown.
+
+- Every push carries `"mutable-content": 1` in `aps` (see the v3.11 payload). iOS starts the app's Notification Service Extension only for a push with this key.
+- The alert, the top-level `surface_id`, `message_id` and `run_id`, the collapse id and the rule of which messages push are unchanged.
+- A device without such an extension (the watch, an older iPhone build) shows the alert as before.
+
+No new route, field or frame.

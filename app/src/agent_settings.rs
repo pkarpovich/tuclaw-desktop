@@ -1,4 +1,4 @@
-use tuclaw_core::model::AgentId;
+use tuclaw_core::model::{AgentId, ChannelId};
 use tuclaw_core::v3::{self, Role, SurfaceId, WiringChange};
 
 use crate::link;
@@ -14,6 +14,7 @@ pub struct Settings {
 pub enum Target {
     Agent(AgentId),
     Me,
+    Channel(ChannelId),
 }
 
 impl Settings {
@@ -21,6 +22,7 @@ impl Settings {
         match self.target {
             Target::Agent(agent) => Some(agent),
             Target::Me => None,
+            Target::Channel(_) => None,
         }
     }
 }
@@ -38,6 +40,52 @@ pub enum Field {
     Name,
     Description,
     Model,
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archiving {
+    Archive,
+    Unarchive,
+}
+
+pub fn archive_ignored(wanted: Option<bool>, answer: &v3::Agent) -> Option<String> {
+    match (wanted, answer.archived_at) {
+        (Some(true), None) => Some("This daemon cannot archive agents yet.".to_string()),
+        (Some(true), Some(_)) => None,
+        (Some(false), _) => None,
+        (None, _) => None,
+    }
+}
+
+pub fn led_with_others(surfaces: &[v3::Surface], agent: AgentId) -> Vec<String> {
+    let wanted = link::v3_agent_id(agent);
+    let mut names = Vec::new();
+    for surface in surfaces {
+        if surface.archived_at.is_none()
+            && surface.lead_agent_id == Some(wanted)
+            && surface.agents.len() > 1
+        {
+            names.push(surface.name.clone());
+        }
+    }
+    names
+}
+
+pub fn alone_in(surfaces: &[v3::Surface], agent: AgentId) -> Vec<String> {
+    let wanted = link::v3_agent_id(agent);
+    let mut names = Vec::new();
+    for surface in surfaces {
+        if surface.archived_at.is_some() {
+            continue;
+        }
+        if let [only] = surface.agents.as_slice()
+            && only.agent_id == wanted
+        {
+            names.push(surface.name.clone());
+        }
+    }
+    names
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +206,7 @@ mod tests {
     use tuclaw_core::model::AgentId;
     use tuclaw_core::v3::{self, Role, SurfaceId};
 
-    use super::{joinable, joining_role, topics_of};
+    use super::{archive_ignored, joinable, joining_role, topics_of};
 
     fn world() -> (Vec<v3::Surface>, Vec<v3::Agent>) {
         let surfaces = serde_json::from_str(include_str!("../../core/testdata/v3/surfaces.json"))
@@ -166,6 +214,21 @@ mod tests {
         let agents = serde_json::from_str(include_str!("../../core/testdata/v3/agents.json"))
             .expect("agents");
         (surfaces, agents)
+    }
+
+    #[test]
+    fn an_archive_the_daemon_ignored_is_reported() {
+        let agents: Vec<v3::Agent> =
+            serde_json::from_str(include_str!("../../core/testdata/v3/agents.json")).unwrap();
+        let active = &agents[0];
+        let archived = &agents[2];
+        assert_eq!(
+            archive_ignored(Some(true), active).as_deref(),
+            Some("This daemon cannot archive agents yet.")
+        );
+        assert_eq!(archive_ignored(Some(true), archived), None);
+        assert_eq!(archive_ignored(Some(false), active), None);
+        assert_eq!(archive_ignored(None, active), None);
     }
 
     #[test]

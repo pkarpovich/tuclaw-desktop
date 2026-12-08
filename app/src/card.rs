@@ -85,6 +85,7 @@ fn profile(people: &People, agent: AgentId) -> Option<Profile> {
     let busy = match &known.status {
         AgentStatus::Busy(task) => Some(SharedString::from(format!("Busy {task}"))),
         AgentStatus::Idle => None,
+        AgentStatus::Archived => Some(SharedString::new_static("Archived")),
     };
     Some(Profile {
         agent,

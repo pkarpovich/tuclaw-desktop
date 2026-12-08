@@ -26,16 +26,16 @@ use uuid::Uuid;
 use super::client::AvatarOwner;
 use super::dto::{
     Agent, AgentId, AgentRun, AgentState, Attachment, AttachmentId, AttachmentKind, Author,
-    AuthorKind, AvatarSet, AvatarUrl, Binding, Channel, ClientMessageId, ContextUsage, FireMark,
-    Group, GroupId, ImageKind, InputId, Me, MePatch, Message, MessageId, MessageKind, MessagesPage,
-    Mirror, Outcome, Placement, Post, Posted, ReadAnswer, ReplyPost, Role, RowKind, RunDetail,
-    RunId, RunRow, RunStatus, RunSummary, Schedule, ScheduleKind, Seq, StepRow, SuggestedReplies,
-    Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId,
-    Usage, Wiring, WiringChange,
+    AuthorKind, AvatarSet, AvatarUrl, Binding, Chain, ChainState, Channel, ClientMessageId,
+    ContextUsage, FilePart, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message,
+    MessageId, MessageKind, MessagesPage, Mirror, Outcome, Placement, Post, Posted, ReadAnswer,
+    ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary, Schedule,
+    ScheduleKind, Seq, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun,
+    Task, TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
 };
 use super::frames::{
-    AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, RunFinished,
-    RunSnapshot, RunStarted, StepText, TaskUpdate, ToolFinished, ToolStarted, decode,
+    AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, InputClaimed,
+    RunFinished, RunSnapshot, RunStarted, StepText, TaskUpdate, ToolFinished, ToolStarted, decode,
 };
 use super::runtime::handle;
 use super::transport::{ApiError, Body, Connection, Method, PublicUrl, Request, Transport};
@@ -182,6 +182,7 @@ enum Script {
     ToolFinish(RunId, ToolFinished),
     Task(RunId, TaskUpdate),
     Finished(RunId, RunFinished),
+    Claimed(RunId, InputId),
 }
 
 impl Script {
@@ -196,6 +197,7 @@ impl Script {
             Script::ToolFinish(run, _) => Some(run),
             Script::Task(run, _) => Some(run),
             Script::Finished(run, _) => Some(run),
+            Script::Claimed(run, _) => Some(run),
         }
     }
 
@@ -210,6 +212,7 @@ impl Script {
             Script::ToolFinish(_, _) => STEP_DELAY,
             Script::Task(_, _) => STEP_DELAY,
             Script::Finished(_, _) => STEP_DELAY,
+            Script::Claimed(_, _) => STEP_DELAY,
         }
     }
 }
@@ -227,6 +230,7 @@ enum Reach {
 
 struct World {
     scenario: Scenario,
+    joins: bool,
     now: OffsetDateTime,
     head: i64,
     ring: VecDeque<(i64, String)>,
@@ -247,6 +251,7 @@ struct World {
     tasks: Vec<Task>,
     task_runs: HashMap<TaskId, Vec<TaskRun>>,
     fires: Vec<(SurfaceId, FireMark)>,
+    chains: Vec<Chain>,
     avatars: HashMap<AvatarOwner, Avatar>,
     next_message: i64,
     next_input: i64,
@@ -330,6 +335,12 @@ impl MockTransport {
     /// Fires an automation now: records the attempt and sends `task.fired` on its surface.
     pub fn fire_task(&self, id: &TaskId, outcome: Outcome) {
         self.lock().fire(id, outcome);
+    }
+
+    /// Sends `chain` as a `chain.updated` now, its `seq` set to the frame's, and keeps it for the
+    /// newest page while it is not closed (v3.18).
+    pub fn update_chain(&self, chain: Chain) {
+        self.lock().update_chain(chain);
     }
 
     /// Serves `bytes` at a public `url`, as a picture host an agent links to would.
@@ -481,6 +492,13 @@ impl MockTransport {
         self.lock().subscribers.clear();
     }
 
+    /// Makes the next post join the user run of the same agent going on its surface, as the daemon
+    /// does since v3.16: the post gets an `input.claimed` before that run's answer and no run of its
+    /// own. A post with no such run to join runs as usual.
+    pub fn join_next_post(&self) {
+        self.lock().joins = true;
+    }
+
     fn lock(&self) -> MutexGuard<'_, World> {
         lock(&self.world)
     }
@@ -555,6 +573,7 @@ impl Transport for MockTransport {
 }
 
 const VOICE_LIMIT: usize = 20 * 1024 * 1024;
+const FILE_COUNT: usize = 10;
 const NAME_LIMIT: usize = 64;
 const VOICE_ATTACHMENTS: i64 = 100;
 const VOICE_TRANSCRIPT: &str = "Что нового за сегодня?";
@@ -583,6 +602,36 @@ fn answer_text() -> String {
         "| сливки | 5 |",
     ]
     .join("\n")
+}
+
+fn picture_kind(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let size = match (bytes.get(16..20), bytes.get(20..24)) {
+            (Some(width), Some(height)) => Some((
+                u32::from_be_bytes(width.try_into().ok()?),
+                u32::from_be_bytes(height.try_into().ok()?),
+            )),
+            _ => None,
+        };
+        return Some(("image/png", size));
+    }
+    if bytes.starts_with(b"GIF8") {
+        let size = match (bytes.get(6..8), bytes.get(8..10)) {
+            (Some(width), Some(height)) => Some((
+                u32::from(u16::from_le_bytes(width.try_into().ok()?)),
+                u32::from(u16::from_le_bytes(height.try_into().ok()?)),
+            )),
+            _ => None,
+        };
+        return Some(("image/gif", size));
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(("image/jpeg", None));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        return Some(("image/webp", None));
+    }
+    None
 }
 
 fn run_script(begin: Begin) -> Vec<Script> {
@@ -676,6 +725,7 @@ impl World {
         let base = datetime!(2026-10-03 09:00 UTC);
         let mut world = World {
             scenario,
+            joins: false,
             now: base + TimeDuration::hours(7),
             head: 1200,
             ring: VecDeque::new(),
@@ -696,6 +746,7 @@ impl World {
             tasks: Vec::new(),
             task_runs: HashMap::new(),
             fires: Vec::new(),
+            chains: Vec::new(),
             avatars: HashMap::from([
                 (
                     AvatarOwner::Agent(AgentId(1)),
@@ -800,6 +851,7 @@ impl World {
         }
         let mut world = World {
             scenario,
+            joins: false,
             now,
             head: 1,
             ring: VecDeque::new(),
@@ -820,6 +872,7 @@ impl World {
             tasks,
             task_runs: HashMap::new(),
             fires: Vec::new(),
+            chains: Vec::new(),
             avatars: HashMap::new(),
             next_message,
             next_input: 1,
@@ -1042,6 +1095,9 @@ impl World {
                 mime: "audio/ogg".into(),
                 size_bytes: u64::try_from(TONE.len()).unwrap_or(u64::MAX),
                 duration_ms: Some(3006),
+                name: None,
+                width: None,
+                height: None,
             }],
             suggested_replies: None,
         };
@@ -1101,6 +1157,93 @@ impl World {
         });
     }
 
+    fn archived_ident(&self, agent: AgentId) -> Option<String> {
+        for candidate in &self.agents {
+            if candidate.id == agent && candidate.archived_at.is_some() {
+                return Some(candidate.ident.clone());
+            }
+        }
+        None
+    }
+
+    fn system_notice(&mut self, surface: SurfaceId, text: &str) -> Message {
+        Message {
+            id: self.next_message(),
+            surface_id: surface,
+            kind: MessageKind::Notice,
+            author: Author {
+                kind: AuthorKind::System,
+                agent_id: Some(AgentId(0)),
+            },
+            addressed_agent_id: None,
+            reply_to_message_id: None,
+            text: text.into(),
+            run_id: None,
+            origin: "system".into(),
+            channel: None,
+            client_message_id: None,
+            created_at: self.now,
+            run_summary: None,
+            attachments: Vec::new(),
+            suggested_replies: None,
+        }
+    }
+
+    fn set_archived(
+        &mut self,
+        agent: AgentId,
+        index: usize,
+        archived: bool,
+    ) -> Result<(), ApiError> {
+        if !archived {
+            self.agents[index].archived_at = None;
+            return Ok(());
+        }
+        if self.agents[index].archived_at.is_some() {
+            return Ok(());
+        }
+        let ident = self.agents[index].ident.clone();
+        for run in &self.runs {
+            if run.agent == agent && run.finished_at.is_none() {
+                return Err(ApiError::Conflict(format!(
+                    "@{ident} is working, try again when it is idle"
+                )));
+            }
+        }
+        let mut sole = Vec::new();
+        for (position, surface) in self.surfaces.iter().enumerate() {
+            if surface.archived_at.is_some() {
+                continue;
+            }
+            if surface.lead_agent_id == Some(agent) && surface.agents.len() > 1 {
+                return Err(ApiError::Conflict(format!(
+                    "@{ident} leads #{}: make another agent the lead first",
+                    surface.name
+                )));
+            }
+            if let [only] = surface.agents.as_slice()
+                && only.agent_id == agent
+            {
+                sole.push(position);
+            }
+        }
+        let now = self.now;
+        for position in &sole {
+            self.surfaces[*position].archived_at = Some(now);
+        }
+        for task in &mut self.tasks {
+            if task.agent_id == Some(agent) && task.status == TaskStatus::Active {
+                task.status = TaskStatus::Paused;
+            }
+        }
+        self.agents[index].archived_at = Some(now);
+        for position in sole {
+            let surface = self.surfaces[position].id;
+            self.announce_surface(surface);
+        }
+        Ok(())
+    }
+
     fn next_message(&mut self) -> MessageId {
         self.next_message += 1;
         MessageId(self.next_message)
@@ -1158,6 +1301,56 @@ impl World {
             }
         }
         None
+    }
+
+    fn join(&mut self, accepted: InputAccepted, message: Message) -> bool {
+        let mut target = None;
+        for script in &self.queue {
+            if let Script::Finished(run, _) = script
+                && self.user_turn(run) == Some((accepted.surface_id, accepted.agent_id))
+            {
+                target = Some(run.clone());
+            }
+        }
+        let Some(run) = target else {
+            return false;
+        };
+        let mut start = 0;
+        let mut finish = 0;
+        for (index, script) in self.queue.iter().enumerate() {
+            if let Script::Started(begin) = script
+                && begin.id == run
+            {
+                start = index;
+            }
+            if let Script::Finished(id, _) = script
+                && *id == run
+            {
+                finish = index;
+            }
+        }
+        self.queue
+            .insert(finish, Script::Claimed(run, accepted.input_id));
+        self.queue.insert(start, Script::Created(message));
+        self.queue.insert(start, Script::Accepted(accepted));
+        true
+    }
+
+    fn user_turn(&self, run: &RunId) -> Option<(SurfaceId, AgentId)> {
+        for script in &self.queue {
+            if let Script::Started(begin) = script
+                && &begin.id == run
+                && begin.origin == "user"
+            {
+                return Some((begin.surface, begin.agent));
+            }
+        }
+        let index = self.live(run)?;
+        let live = &self.runs[index];
+        if live.origin != "user" {
+            return None;
+        }
+        Some((live.surface, live.agent))
     }
 
     fn floor(&self) -> i64 {
@@ -1345,9 +1538,75 @@ impl World {
             mime: kind.mime().into(),
             size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             duration_ms: None,
+            name: None,
+            width: None,
+            height: None,
         };
         self.media.insert(id, Media::Owned(bytes));
         to_json(&self.accept(surface, post, vec![attachment])?)
+    }
+
+    fn post_files(
+        &mut self,
+        surface: SurfaceId,
+        message: Value,
+        files: Vec<FilePart>,
+    ) -> Result<Value, ApiError> {
+        let Ok(post) = serde_json::from_value::<Post>(message) else {
+            return Err(ApiError::Invalid("the message part is not the post".into()));
+        };
+        if files.len() > FILE_COUNT {
+            return Err(ApiError::Invalid("a message takes at most 10 files".into()));
+        }
+        if files.is_empty() && post.text.trim().is_empty() {
+            return Err(ApiError::Invalid(
+                "the message has no text and no file".into(),
+            ));
+        }
+        for file in &files {
+            if file.bytes.is_empty() {
+                return Err(ApiError::Invalid("a file is empty".into()));
+            }
+            if file.bytes.len() > VOICE_LIMIT {
+                return Err(ApiError::Refused {
+                    code: "too_large".into(),
+                    message: "a file must be at most 20971520 bytes".into(),
+                });
+            }
+        }
+        if self.posted.contains_key(&post.client_message_id) {
+            return to_json(&self.accept(surface, post, Vec::new())?);
+        }
+        let mut attachments = Vec::new();
+        for FilePart { name, mime, bytes } in files {
+            let id = AttachmentId(VOICE_ATTACHMENTS + i64::try_from(self.media.len()).unwrap_or(0));
+            let (kind, mime, width, height) = match picture_kind(&bytes) {
+                Some((found, size)) => (
+                    AttachmentKind::Image,
+                    found.to_string(),
+                    size.map(|(width, _)| width),
+                    size.map(|(_, height)| height),
+                ),
+                None => (
+                    AttachmentKind::File,
+                    mime.unwrap_or_else(|| "application/octet-stream".into()),
+                    None,
+                    None,
+                ),
+            };
+            attachments.push(Attachment {
+                id,
+                kind,
+                mime,
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                duration_ms: None,
+                name,
+                width,
+                height,
+            });
+            self.media.insert(id, Media::Owned(bytes));
+        }
+        to_json(&self.accept(surface, post, attachments)?)
     }
 
     fn accept(
@@ -1358,7 +1617,7 @@ impl World {
     ) -> Result<Posted, ApiError> {
         if let Some((first, posted)) = self.posted.get(&post.client_message_id) {
             if *first != surface {
-                return Err(ApiError::Conflict);
+                return Err(ApiError::Conflict(String::new()));
             }
             return Ok(*posted);
         }
@@ -1379,8 +1638,18 @@ impl World {
                 ));
             }
         }
+        let mut addressed = post.addressed_agent_id;
+        if addressed.is_none()
+            && let Some(quoted) = reply_to
+        {
+            for message in &self.messages {
+                if message.id == quoted && message.author.kind == AuthorKind::Agent {
+                    addressed = message.author.agent_id;
+                }
+            }
+        }
         let mut wired = None;
-        if let Some(addressed) = post.addressed_agent_id {
+        if let Some(addressed) = addressed {
             for wiring in &found.agents {
                 if wiring.agent_id == addressed {
                     wired = Some(addressed);
@@ -1402,13 +1671,26 @@ impl World {
             Channel::Desktop,
             Some(post.client_message_id.clone()),
         );
-        message.addressed_agent_id = post.addressed_agent_id;
+        message.addressed_agent_id = addressed;
         message.attachments = attachments.clone();
         message.reply_to_message_id = reply_to;
         if let Some(stored) = self.messages.last_mut() {
-            stored.addressed_agent_id = post.addressed_agent_id;
+            stored.addressed_agent_id = addressed;
             stored.attachments = attachments;
             stored.reply_to_message_id = reply_to;
+        }
+        if let Some(ident) = self.archived_ident(agent) {
+            let posted = Posted {
+                message_id: message.id,
+                input_id: None,
+                agent_id: None,
+            };
+            self.posted
+                .insert(post.client_message_id, (surface, posted));
+            let notice = self.system_notice(surface, &format!("@{ident} is archived."));
+            self.queue.push_back(Script::Created(message));
+            self.queue.push_back(Script::Created(notice));
+            return Ok(posted);
         }
         let input = self.next_input();
         let posted = Posted {
@@ -1418,6 +1700,14 @@ impl World {
         };
         self.posted
             .insert(post.client_message_id, (surface, posted));
+        let joining = InputAccepted {
+            input_id: input,
+            surface_id: surface,
+            agent_id: agent,
+        };
+        if std::mem::take(&mut self.joins) && self.join(joining, message.clone()) {
+            return Ok(posted);
+        }
         self.queue.push_back(Script::Accepted(InputAccepted {
             input_id: input,
             surface_id: surface,
@@ -1451,7 +1741,7 @@ impl World {
         };
         if let Some((first, posted)) = self.posted.get(&client_message_id) {
             if *first != answer.surface_id {
-                return Err(ApiError::Conflict);
+                return Err(ApiError::Conflict(String::new()));
             }
             return Ok(*posted);
         }
@@ -1466,7 +1756,7 @@ impl World {
             )));
         }
         if !replies.open {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let post = Post {
             text: option,
@@ -1517,7 +1807,7 @@ impl World {
 
     fn interrupt(&mut self, run: &RunId) -> Result<(), ApiError> {
         if self.live(run).is_none() {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let mut kept = VecDeque::new();
         for script in self.queue.drain(..) {
@@ -1928,10 +2218,30 @@ impl World {
             return Err(ApiError::NotFound);
         };
         if self.tasks[index].status != from {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         self.tasks[index].status = to;
         to_json(&self.tasks[index])
+    }
+
+    fn update_chain(&mut self, chain: Chain) {
+        let mut chain = chain;
+        chain.seq = Seq(self.head + 1);
+        let mut kept = Vec::new();
+        for known in std::mem::take(&mut self.chains) {
+            if known.id != chain.id {
+                kept.push(known);
+            }
+        }
+        self.chains = kept;
+        let surface = chain.surface_id;
+        let payload = json!({ "chain": chain });
+        match chain.state {
+            ChainState::Closed => {}
+            ChainState::Open => self.chains.push(chain),
+            ChainState::Unknown => self.chains.push(chain),
+        }
+        self.persist("chain.updated", Some(surface), None, &payload);
     }
 
     fn fire(&mut self, id: &TaskId, outcome: Outcome) {
@@ -2136,6 +2446,13 @@ impl World {
                 let surface = parse_surface(id)?;
                 return self.voice(surface, query, method, body);
             }
+            ["surfaces", id, "messages"] => {
+                let surface = parse_surface(id)?;
+                let (Method::Post, Body::Files { message, files }) = (method, body) else {
+                    return Err(ApiError::NotFound);
+                };
+                return self.post_files(surface, message, files);
+            }
             ["agents", id, "avatar"] => {
                 let agent = parse_agent(id)?;
                 let mut known = false;
@@ -2175,6 +2492,10 @@ impl World {
                         Body::Json(json) => self.wire(surface, agent, &json),
                         Body::Empty => Err(ApiError::Invalid("a body is required".into())),
                         Body::Image { kind: _, bytes: _ }
+                        | Body::Files {
+                            message: _,
+                            files: _,
+                        }
                         | Body::Voice {
                             kind: _,
                             bytes: _,
@@ -2192,6 +2513,10 @@ impl World {
                 Body::Image { kind: _, bytes } => self.store_avatar(owner, bytes),
                 Body::Empty
                 | Body::Json(_)
+                | Body::Files {
+                    message: _,
+                    files: _,
+                }
                 | Body::Voice {
                     kind: _,
                     bytes: _,
@@ -2205,6 +2530,10 @@ impl World {
                 }
                 Body::Json(_)
                 | Body::Image { kind: _, bytes: _ }
+                | Body::Files {
+                    message: _,
+                    files: _,
+                }
                 | Body::Voice {
                     kind: _,
                     bytes: _,
@@ -2274,6 +2603,14 @@ impl World {
             Some(Value::String(spec)) => Some(spec.clone()),
             Some(_) => return Err(ApiError::Invalid("model must be a string or null".into())),
         };
+        let archived = match fields.get("archived") {
+            None => None,
+            Some(Value::Bool(archived)) => Some(*archived),
+            Some(_) => return Err(ApiError::Invalid("archived must be a boolean".into())),
+        };
+        if let Some(archived) = archived {
+            self.set_archived(agent, index, archived)?;
+        }
         let stored = &mut self.agents[index];
         if let Some(description) = description {
             stored.description = description;
@@ -2325,7 +2662,7 @@ impl World {
             }
             Role::Mention => {
                 if target.lead_agent_id == Some(agent) {
-                    return Err(ApiError::Conflict);
+                    return Err(ApiError::Conflict(String::new()));
                 }
             }
             Role::Unknown => return Err(ApiError::Invalid("role must be lead or mention".into())),
@@ -2353,7 +2690,7 @@ impl World {
         self.agent_index(agent)?;
         let target = &mut self.surfaces[index];
         if target.lead_agent_id == Some(agent) {
-            return Err(ApiError::Conflict);
+            return Err(ApiError::Conflict(String::new()));
         }
         let mut kept = Vec::new();
         for wiring in std::mem::take(&mut target.agents) {
@@ -2499,10 +2836,23 @@ impl World {
             }
             automations.push(mark.clone());
         }
+        let chains = match before {
+            Some(_) => None,
+            None => {
+                let mut open = Vec::new();
+                for chain in &self.chains {
+                    if chain.surface_id == surface {
+                        open.push(chain.clone());
+                    }
+                }
+                Some(open)
+            }
+        };
         to_json(&MessagesPage {
             messages,
             has_more,
             automations,
+            chains,
         })
     }
 
@@ -2550,8 +2900,10 @@ impl World {
                     "run.reset".into(),
                     "run.finished".into(),
                     "message.created".into(),
+                    "chain.updated".into(),
                     "text.delta".into(),
                     "input.accepted".into(),
+                    "input.claimed".into(),
                 ],
                 ops: vec!["focus".into()],
                 auth: AuthMode::None,
@@ -2817,6 +3169,18 @@ impl World {
                 self.persist("step.task", Some(surface), Some(&run), &task);
             }
             Script::Finished(run, finished) => self.finish(run, finished),
+            Script::Claimed(run, input_id) => {
+                let Some(index) = self.live(&run) else {
+                    return;
+                };
+                let surface = self.runs[index].surface;
+                self.persist(
+                    "input.claimed",
+                    Some(surface),
+                    Some(&run),
+                    &InputClaimed { input_id },
+                );
+            }
         }
     }
 
@@ -3089,6 +3453,7 @@ fn seed_agents() -> Vec<Agent> {
                 live_run: None,
                 home_surface_id: home.map(SurfaceId),
                 avatar_url: None,
+                archived_at: None,
             }
         };
     vec![
@@ -3153,8 +3518,10 @@ mod tests {
             Frame::SurfaceRead(_) => "surface.read",
             Frame::SurfaceUpdated(_) => "surface.updated",
             Frame::GroupsChanged(_) => "groups.changed",
+            Frame::ChainUpdated(_) => "chain.updated",
             Frame::TextDelta(_) => "text.delta",
             Frame::InputAccepted(_) => "input.accepted",
+            Frame::InputClaimed(_) => "input.claimed",
             Frame::Unknown(_) => "unknown",
         }
     }
@@ -3319,7 +3686,7 @@ mod tests {
         let resumed = block_on(client.set_task_paused(&lights, Pause::Resume)).expect("resumes");
         assert_eq!(resumed.status, TaskStatus::Active);
         let again = block_on(client.set_task_paused(&lights, Pause::Resume));
-        let Err(ApiError::Conflict) = again else {
+        let Err(ApiError::Conflict(_)) = again else {
             panic!("resuming an active automation conflicts");
         };
         let paused = block_on(client.set_task_paused(&lights, Pause::Pause)).expect("pauses");
@@ -3406,6 +3773,322 @@ mod tests {
         );
     }
 
+    fn fixture_chain() -> Chain {
+        let Frame::ChainUpdated(updated) = crate::v3::golden::frame("chain_updated") else {
+            panic!("chain.updated decodes");
+        };
+        updated.chain
+    }
+
+    #[test]
+    fn a_chain_update_is_a_persisted_frame_and_the_newest_page_holds_open_chains() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        let head = mock.head();
+        mock.update_chain(fixture_chain());
+        let frames = drain(&mut connection);
+        let [Frame::ChainUpdated(updated)] = frames.as_slice() else {
+            panic!("one chain.updated, got {:?}", kinds(&frames));
+        };
+        assert_eq!(updated.seq, Seq(head.0 + 1));
+        assert_eq!(updated.chain.seq, updated.seq);
+        let page = block_on(client.messages(SurfaceId(1), 50)).expect("page");
+        assert_eq!(page.chains, Some(vec![updated.chain.clone()]));
+        let other = block_on(client.messages(SurfaceId(2), 50)).expect("page");
+        assert_eq!(other.chains, Some(Vec::new()));
+        let older = block_on(client.messages_before(SurfaceId(1), MessageId(9000), 50))
+            .expect("older page");
+        assert_eq!(older.chains, None);
+        let mut closed = fixture_chain();
+        closed.state = ChainState::Closed;
+        mock.update_chain(closed);
+        let page = block_on(client.messages(SurfaceId(1), 50)).expect("page");
+        assert_eq!(page.chains, Some(Vec::new()));
+        let mut connection = block_on(client.connect(Some(head))).expect("reconnects");
+        let mut replayed = Vec::new();
+        for frame in drain(&mut connection) {
+            if let Frame::ChainUpdated(updated) = frame {
+                replayed.push(updated.chain.state);
+            }
+        }
+        assert_eq!(replayed, vec![ChainState::Open, ChainState::Closed]);
+    }
+
+    const PNG: &[u8] = include_bytes!("../../testdata/v3/media/avatar_agent.png");
+
+    fn file(name: Option<&str>, mime: Option<&str>, bytes: &[u8]) -> FilePart {
+        FilePart {
+            name: name.map(str::to_string),
+            mime: mime.map(str::to_string),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_post_with_files_stores_an_image_and_a_file_and_serves_them() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        let files = vec![
+            file(Some("shot.png"), Some("image/png"), PNG),
+            file(Some("notes.txt"), Some("text/plain"), b"first line"),
+            file(None, None, b"%PDF-1.7"),
+        ];
+        let posted =
+            block_on(client.post_files(SurfaceId(1), &post("", None), files)).expect("posted");
+        mock.play_all();
+        let mut stored = None;
+        for frame in drain(&mut connection) {
+            if let Frame::MessageCreated(created) = frame
+                && created.message.id == posted.message_id
+            {
+                stored = Some(created.message);
+            }
+        }
+        let stored = stored.expect("the message arrives");
+        assert_eq!(stored.text, "");
+        let mut kinds = Vec::new();
+        for attachment in &stored.attachments {
+            kinds.push((
+                attachment.kind,
+                attachment.mime.clone(),
+                attachment.name.clone(),
+            ));
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                (
+                    AttachmentKind::Image,
+                    "image/png".to_string(),
+                    Some("shot.png".to_string())
+                ),
+                (
+                    AttachmentKind::File,
+                    "text/plain".to_string(),
+                    Some("notes.txt".to_string())
+                ),
+                (
+                    AttachmentKind::File,
+                    "application/octet-stream".to_string(),
+                    None
+                ),
+            ]
+        );
+        assert!(stored.attachments[0].width.is_some_and(|width| width > 0));
+        let fetched = block_on(client.attachment(stored.attachments[1].id)).expect("served");
+        assert_eq!(fetched, b"first line");
+        assert!(posted.input_id.is_some());
+    }
+
+    #[test]
+    fn a_post_with_files_refuses_what_the_contract_refuses() {
+        let (_mock, client) = stepped();
+        let many = vec![file(None, None, b"x"); 11];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("eleven", None), many));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("eleven files are refused, got {refused:?}");
+        };
+        let empty = vec![file(Some("empty.txt"), None, b"")];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("empty", None), empty));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("an empty file is refused, got {refused:?}");
+        };
+        let refused = block_on(client.post_files(SurfaceId(1), &post("  ", None), Vec::new()));
+        let Err(ApiError::Invalid(_)) = refused else {
+            panic!("no text and no file is refused, got {refused:?}");
+        };
+        let huge = vec![FilePart {
+            name: Some("huge.bin".into()),
+            mime: None,
+            bytes: vec![0; VOICE_LIMIT + 1],
+        }];
+        let refused = block_on(client.post_files(SurfaceId(1), &post("huge", None), huge));
+        let Err(ApiError::Refused { code, message: _ }) = refused else {
+            panic!("a file over 20 MiB is refused, got {refused:?}");
+        };
+        assert_eq!(code, "too_large");
+    }
+
+    #[test]
+    fn a_repeated_post_with_files_stores_nothing_again() {
+        let (mock, client) = stepped();
+        let once = post("screenshot", None);
+        let files = vec![file(Some("shot.png"), None, PNG)];
+        let first =
+            block_on(client.post_files(SurfaceId(1), &once, files.clone())).expect("posted");
+        let again = block_on(client.post_files(SurfaceId(1), &once, files)).expect("posted");
+        assert_eq!(first, again);
+        mock.play_all();
+        let page = block_on(client.messages(SurfaceId(1), 200)).expect("page");
+        let mut copies = 0;
+        for message in &page.messages {
+            if message.client_message_id == Some(once.client_message_id.clone()) {
+                copies += 1;
+            }
+        }
+        assert_eq!(copies, 1);
+    }
+
+    fn archive(client: &Client, agent: i64, archived: bool) -> Result<Agent, ApiError> {
+        block_on(client.update_agent(
+            AgentId(agent),
+            &AgentPatch {
+                description: None,
+                model: ModelChange::Keep,
+                archived: Some(archived),
+            },
+        ))
+    }
+
+    #[test]
+    fn archiving_refuses_a_lead_with_company_and_a_working_agent() {
+        let (_mock, client) = stepped();
+        let Err(ApiError::Conflict(lead)) = archive(&client, 1, true) else {
+            panic!("the lead of General with Magnet Feed wired is refused");
+        };
+        assert!(lead.contains("#General"), "{lead}");
+        let Err(ApiError::Conflict(working)) = archive(&client, 3, true) else {
+            panic!("an agent with a live run is refused");
+        };
+        assert!(working.contains("working"), "{working}");
+    }
+
+    #[test]
+    fn archiving_the_only_agent_archives_its_surface_and_pauses_its_tasks() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(3)]);
+        let archived = archive(&client, 2, true).expect("Home is archived");
+        assert!(archived.archived_at.is_some());
+        let mut updated = Vec::new();
+        for frame in drain(&mut connection) {
+            if let Frame::SurfaceUpdated(update) = frame {
+                updated.push((update.surface.id, update.surface.archived_at.is_some()));
+            }
+        }
+        assert_eq!(updated, vec![(SurfaceId(3), true)]);
+        let tasks = block_on(client.tasks(TaskScope::Recent)).expect("tasks");
+        for task in tasks {
+            if task.agent_id == Some(AgentId(2)) {
+                assert_ne!(task.status, TaskStatus::Active, "{:?}", task.id);
+            }
+        }
+        let restored = archive(&client, 2, false).expect("Home is back");
+        assert_eq!(restored.archived_at, None);
+        let surfaces = block_on(client.surfaces()).expect("surfaces");
+        let home = surfaces
+            .iter()
+            .find(|surface| surface.id == SurfaceId(3))
+            .expect("Smart Home");
+        assert!(
+            home.archived_at.is_some(),
+            "unarchiving leaves the surface archived"
+        );
+    }
+
+    #[test]
+    fn a_post_to_an_archived_agent_is_kept_with_a_notice_and_wakes_nobody() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(3)]);
+        archive(&client, 2, true).expect("Home is archived");
+        drain(&mut connection);
+        let posted = block_on(client.post(SurfaceId(3), &post("Lights off?", Some(AgentId(2)))))
+            .expect("posted");
+        assert_eq!((posted.input_id, posted.agent_id), (None, None));
+        mock.play_all();
+        let mut texts = Vec::new();
+        let mut started = 0;
+        for frame in drain(&mut connection) {
+            match frame {
+                Frame::MessageCreated(created) => texts.push(created.message.text),
+                Frame::RunStarted(_) => started += 1,
+                Frame::Hello(_) => {}
+                Frame::Gap(_) => {}
+                Frame::RunSnapshot(_) => {}
+                Frame::StepText(_) => {}
+                Frame::ToolStarted(_) => {}
+                Frame::ToolFinished(_) => {}
+                Frame::Task(_) => {}
+                Frame::Status(_) => {}
+                Frame::RunReset(_) => {}
+                Frame::RunFinished(_) => {}
+                Frame::TaskFired(_) => {}
+                Frame::SurfaceRead(_) => {}
+                Frame::SurfaceUpdated(_) => {}
+                Frame::GroupsChanged(_) => {}
+                Frame::ChainUpdated(_) => {}
+                Frame::TextDelta(_) => {}
+                Frame::InputAccepted(_) => {}
+                Frame::InputClaimed(_) => {}
+                Frame::Unknown(_) => {}
+            }
+        }
+        assert_eq!(
+            texts,
+            vec!["Lights off?".to_string(), "@home is archived.".to_string()]
+        );
+        assert_eq!(started, 0);
+    }
+
+    fn reply_wakes(
+        mock: &MockTransport,
+        client: &Client,
+        author: i64,
+    ) -> (AgentId, Option<AgentId>) {
+        let mut connection = connected(mock, client, vec![SurfaceId(1)]);
+        mock.agent_posts(SurfaceId(1), AgentId(author), "The digest is ready.");
+        mock.play_all();
+        let mut quoted = None;
+        for frame in drain(&mut connection) {
+            if let Frame::MessageCreated(created) = frame {
+                quoted = Some(created.message.id);
+            }
+        }
+        let quoted = quoted.expect("the agent's post arrived");
+        let reply = Post {
+            text: "Send it to me".into(),
+            addressed_agent_id: None,
+            client_message_id: ClientMessageId::random(),
+            reply_to_message_id: Some(quoted),
+        };
+        let posted = block_on(client.post(SurfaceId(1), &reply)).expect("posted");
+        mock.play_all();
+        let mut woken = None;
+        let mut addressed = None;
+        for frame in drain(&mut connection) {
+            if let Frame::RunStarted(started) = &frame
+                && woken.is_none()
+            {
+                woken = Some(started.body.agent_id);
+            }
+            if let Frame::MessageCreated(created) = frame
+                && created.message.id == posted.message_id
+            {
+                addressed = created.message.addressed_agent_id;
+            }
+        }
+        (woken.expect("a run started"), addressed)
+    }
+
+    #[test]
+    fn a_reply_to_an_agent_message_wakes_its_author() {
+        let (mock, client) = stepped();
+        assert_eq!(
+            reply_wakes(&mock, &client, 3),
+            (AgentId(3), Some(AgentId(3))),
+            "Magnet Feed is wired in General, so its reply reaches it"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_an_unwired_author_goes_to_the_lead_but_names_the_author() {
+        let (mock, client) = stepped();
+        assert_eq!(
+            reply_wakes(&mock, &client, 2),
+            (AgentId(1), Some(AgentId(2))),
+            "Home is not wired in General, so Jarvis answers"
+        );
+    }
+
     #[test]
     fn a_post_plays_the_contract_order_with_the_answer_before_the_finish() {
         let (mock, client) = stepped();
@@ -3452,6 +4135,73 @@ mod tests {
     }
 
     #[test]
+    fn a_joining_post_is_claimed_into_the_running_turn() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        let first =
+            block_on(client.post(SurfaceId(1), &post("Chanterelles?", None))).expect("posted");
+        mock.join_next_post();
+        let second = block_on(client.post(SurfaceId(1), &post("okay?", None))).expect("posted");
+        assert!(mock.play_all() > 10);
+        let frames = drain(&mut connection);
+        assert_eq!(
+            collapse(kinds(&frames)),
+            vec![
+                "input.accepted",
+                "message.created",
+                "input.accepted",
+                "message.created",
+                "run.started",
+                "text.delta",
+                "step.text",
+                "step.tool_started",
+                "step.tool_finished",
+                "step.task",
+                "text.delta",
+                "step.text",
+                "input.claimed",
+                "message.created",
+                "run.finished",
+            ]
+        );
+        let mut started = Vec::new();
+        let mut claimed = Vec::new();
+        for frame in &frames {
+            if let Frame::RunStarted(event) = frame {
+                started.push((event.run_id.clone(), event.body.input_ids.clone()));
+            }
+            if let Frame::InputClaimed(event) = frame {
+                claimed.push((event.run_id.clone(), vec![event.body.input_id]));
+            }
+        }
+        let first = first.input_id.expect("an input");
+        let second = second.input_id.expect("an input");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].1, vec![first]);
+        assert_eq!(claimed, vec![(started[0].0.clone(), vec![second])]);
+    }
+
+    #[test]
+    fn a_join_needs_a_user_turn_of_the_agent_on_the_surface() {
+        let (mock, client) = stepped();
+        let mut connection = connected(&mock, &client, vec![SurfaceId(1)]);
+        mock.join_next_post();
+        block_on(client.post(SurfaceId(1), &post("Chanterelles?", None))).expect("posted");
+        mock.play_all();
+        let mut claims = 0;
+        let mut starts = 0;
+        for frame in drain(&mut connection) {
+            if let Frame::InputClaimed(_) = frame {
+                claims += 1;
+            }
+            if let Frame::RunStarted(_) = frame {
+                starts += 1;
+            }
+        }
+        assert_eq!((claims, starts), (0, 1));
+    }
+
+    #[test]
     fn posts_route_to_the_addressed_agent_or_the_lead() {
         let (_mock, client) = stepped();
         let addressed =
@@ -3480,7 +4230,7 @@ mod tests {
         assert_eq!(mock.pending(), pending);
         assert_eq!(
             block_on(client.post(SurfaceId(3), &first)),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         assert_eq!(mock.pending(), pending);
     }
@@ -3520,7 +4270,7 @@ mod tests {
                 answer.id,
                 &tap("Skip", "c0ffee00-0000-4000-8000-000000000002")
             )),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         let page = block_on(client.messages(SurfaceId(1), 200)).expect("page");
         let mut reread = None;
@@ -3661,7 +4411,10 @@ mod tests {
         };
         assert_eq!(finished.body.terminal_reason, "interrupted");
         assert!(!finished.body.is_error);
-        assert_eq!(block_on(client.interrupt(&run)), Err(ApiError::Conflict));
+        assert_eq!(
+            block_on(client.interrupt(&run)),
+            Err(ApiError::Conflict(String::new()))
+        );
         let detail = block_on(client.run(&run)).expect("the run");
         assert_eq!(detail.run.status, RunStatus::Interrupted);
     }
@@ -3918,6 +4671,7 @@ mod tests {
             &AgentPatch {
                 description: Some("Pulls releases".into()),
                 model: ModelChange::Set("opus[1m]:high".into()),
+                archived: None,
             },
         ))
         .expect("patched");
@@ -3928,6 +4682,7 @@ mod tests {
             &AgentPatch {
                 description: None,
                 model: ModelChange::Default,
+                archived: None,
             },
         ))
         .expect("reset");
@@ -3938,6 +4693,7 @@ mod tests {
             &AgentPatch {
                 description: Some("x".repeat(DESCRIPTION_LIMIT + 1)),
                 model: ModelChange::Keep,
+                archived: None,
             },
         ));
         assert!(matches!(long, Err(ApiError::Invalid(_))));
@@ -3946,6 +4702,7 @@ mod tests {
             &AgentPatch {
                 description: None,
                 model: ModelChange::Keep,
+                archived: None,
             },
         ));
         assert_eq!(unknown, Err(ApiError::NotFound));
@@ -3988,7 +4745,7 @@ mod tests {
         assert_eq!(leads, 1);
         assert_eq!(
             block_on(client.remove_wiring(surface, fresh)),
-            Err(ApiError::Conflict)
+            Err(ApiError::Conflict(String::new()))
         );
         let demoted = block_on(client.set_wiring(
             surface,
@@ -3998,7 +4755,7 @@ mod tests {
                 listens: true,
             },
         ));
-        assert_eq!(demoted, Err(ApiError::Conflict));
+        assert_eq!(demoted, Err(ApiError::Conflict(String::new())));
         block_on(client.remove_wiring(surface, old_lead)).expect("the demoted lead leaves");
         block_on(client.remove_wiring(surface, old_lead)).expect("removing twice is fine");
         let after = block_on(client.surfaces()).expect("surfaces");

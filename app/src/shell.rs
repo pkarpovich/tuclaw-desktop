@@ -1,20 +1,20 @@
 use gpui::{
-    AnyElement, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Window,
-    actions, anchored, deferred, div, phi, point, prelude::*, px,
+    AnyElement, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription,
+    Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_kit::base::TextSelection;
 
 use crate::agent_settings::Target;
-use crate::agents::AgentsView;
+use crate::agents::{self, AgentsView};
 use crate::automations_panel;
-use crate::automations_view::AutomationsView;
-use crate::channels_view::ChannelsView;
+use crate::automations_view::{self, AutomationsView};
+use crate::channel_panel::ChannelPanel;
+use crate::channels_view::{self, ChannelsView};
 use crate::control::{self, button};
-use crate::feed::Feed;
+use crate::feed::{self, Feed};
 use crate::icon::{Glyph, icon};
 use crate::inspector::{self, InspectorActions, InspectorInput, OnClose, OnFilter};
-use crate::link::Source;
 use crate::profile_panel::ProfilePanel;
 use crate::runlog::OnDisclose;
 use crate::settings_panel::{self, SettingsPanel};
@@ -23,9 +23,10 @@ use crate::settings_panel::{self, SettingsPanel};
 enum SlotPanel {
     Agent(Entity<SettingsPanel>),
     Me(Entity<ProfilePanel>),
+    Channel(Entity<ChannelPanel>),
 }
 use crate::sidebar::Sidebar;
-use crate::state::{AppState, Link, Segment, SidebarVisibility, StateEvent, View};
+use crate::state::{AppState, Link, SidebarVisibility, StateEvent, View};
 use crate::theme;
 use crate::viewer;
 
@@ -39,6 +40,7 @@ const CONTENT_INSET: f32 = 6.;
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
 const TRAFFIC_LIGHTS_WIDTH: f32 = 60.;
 const TRAFFIC_LIGHTS_GAP: f32 = 14.;
+const TITLE_INSET: f32 = 20.;
 
 pub fn traffic_light_position() -> Point<Pixels> {
     point(
@@ -90,6 +92,8 @@ impl Shell {
                 StateEvent::ChannelsChanged => {}
                 StateEvent::Alert(_) => {}
                 StateEvent::ReplyStarted => {}
+                StateEvent::ChainsChanged => {}
+                StateEvent::FilesFailed(_) => {}
             },
         );
         let built = state.clone();
@@ -126,6 +130,7 @@ impl Shell {
         let current = match &self.settings {
             Some(SlotPanel::Agent(panel)) => Some(Target::Agent(panel.read(cx).agent())),
             Some(SlotPanel::Me(_)) => Some(Target::Me),
+            Some(SlotPanel::Channel(panel)) => Some(Target::Channel(panel.read(cx).channel())),
             None => None,
         };
         if wanted == current {
@@ -139,6 +144,9 @@ impl Shell {
             Some(Target::Me) => Some(SlotPanel::Me(
                 cx.new(|cx| ProfilePanel::new(state, window, cx)),
             )),
+            Some(Target::Channel(channel)) => Some(SlotPanel::Channel(
+                cx.new(|cx| ChannelPanel::new(state, channel, window, cx)),
+            )),
             None => None,
         };
     }
@@ -147,6 +155,7 @@ impl Shell {
         let panel = match self.settings.clone()? {
             SlotPanel::Agent(panel) => panel.into_any_element(),
             SlotPanel::Me(panel) => panel.into_any_element(),
+            SlotPanel::Channel(panel) => panel.into_any_element(),
         };
         Some(
             card()
@@ -163,16 +172,22 @@ impl Shell {
         let state = self.state.read(cx);
         let view = state.view();
         match view {
-            View::Channels => vec![
-                card()
-                    .id("content-card")
-                    .debug_selector(|| "content-card".to_string())
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .child(self.channels.clone())
-                    .into_any_element(),
-            ],
+            View::Channels => {
+                let mut cards = vec![
+                    card()
+                        .id("content-card")
+                        .debug_selector(|| "content-card".to_string())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(self.channels.clone())
+                        .into_any_element(),
+                ];
+                if let Some(panel) = self.settings_card() {
+                    cards.push(panel);
+                }
+                cards
+            }
             View::Automations => {
                 let mut cards = vec![
                     card()
@@ -330,33 +345,6 @@ impl Shell {
         )
     }
 
-    fn segment(
-        &self,
-        segment: Segment,
-        active: Segment,
-        label: &'static str,
-        selector: &'static str,
-    ) -> impl IntoElement {
-        let state = self.state.clone();
-        control::segment(selector, segment == active)
-            .px(px(12.))
-            .py(px(4.))
-            .rounded(px(7.))
-            .text_size(px(12.5))
-            .line_height(phi())
-            .styles(|styles| {
-                styles.pressed(|style| {
-                    style.shadow(vec![
-                        BoxShadow::new(px(0.), px(1.), theme::shadow()).blur_radius(px(2.)),
-                    ])
-                })
-            })
-            .on_change(move |_pressed, _event, _window, cx| {
-                state.update(cx, |state, cx| state.activate_segment(segment, cx));
-            })
-            .child(label)
-    }
-
     fn sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         button("sidebar-toggle")
             .accessibility_label("Toggle the sidebar")
@@ -370,9 +358,56 @@ impl Shell {
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.state.read(cx).active_segment();
         let sidebar = self.state.read(cx).sidebar();
         let lights_end = GUTTER + CONTENT_INSET + TRAFFIC_LIGHTS_WIDTH + TRAFFIC_LIGHTS_GAP;
+        let (lead, actions) = {
+            let state = self.state.read(cx);
+            match state.view() {
+                View::Conversation => {
+                    let mut actions = feed::bar_actions(&self.state, cx);
+                    let at = actions.len().saturating_sub(1);
+                    actions.insert(at, search_button().into_any_element());
+                    (feed::bar_lead(&self.state, cx), actions)
+                }
+                View::Agents => (
+                    heading("Agents", agents::summary(&state.people())),
+                    vec![search_button().into_any_element()],
+                ),
+                View::Automations => (
+                    heading("Automations", automations_view::summary(state)),
+                    vec![search_button().into_any_element()],
+                ),
+                View::Channels => (
+                    heading("Channels", channels_view::summary(state)),
+                    vec![search_button().into_any_element()],
+                ),
+            }
+        };
+        let mut actions = actions;
+        match self.state.read(cx).view() {
+            View::Channels => actions.push(self.new_group_button(cx).into_any_element()),
+            View::Conversation => {}
+            View::Agents => {}
+            View::Automations => {}
+        }
+        let mut status = div()
+            .id("link-status")
+            .debug_selector(|| "link-status".to_string())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .text_size(px(11.5))
+            .text_color(theme::text_muted())
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(link_tone(self.state.read(cx).link())),
+            );
+        if let Some(label) = link_label(self.state.read(cx)) {
+            status = status.child(label);
+        }
         div()
             .flex()
             .flex_none()
@@ -396,46 +431,37 @@ impl Shell {
                 }
             })
             .child(
-                control::segments("segments")
-                    .gap(px(3.))
-                    .p(px(3.))
-                    .rounded(px(9.))
-                    .bg(theme::sunken())
-                    .child(self.segment(Segment::Channel, active, "Channel", "segment-channel"))
-                    .child(self.segment(Segment::Agents, active, "Agents", "segment-agents"))
-                    .child(self.segment(
-                        Segment::Automations,
-                        active,
-                        "Automations",
-                        "segment-automations",
-                    )),
+                div()
+                    .id("bar-title")
+                    .debug_selector(|| "bar-title".to_string())
+                    .flex()
+                    .flex_shrink_0()
+                    .min_w(px(0.))
+                    .pl(px(TITLE_INSET))
+                    .child(lead),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .id("link-status")
-                            .debug_selector(|| "link-status".to_string())
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.5))
-                            .text_color(theme::text_muted())
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(link_tone(self.state.read(cx).link())),
-                            )
-                            .child(link_label(self.state.read(cx))),
-                    )
-                    .child(settings_affordance()),
+                    .gap(px(4.))
+                    .children(actions)
+                    .child(status),
             )
+    }
+
+    fn new_group_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        control::action("bar-new-group", control::Tone::Solid, control::Size::Medium)
+            .rounded_full()
+            .on_click(cx.listener(|shell, _event, window, cx| {
+                shell
+                    .channels
+                    .update(cx, |view, cx| view.start_group(window, cx));
+            }))
+            .child(icon(Glyph::Add, px(12.), theme::card()))
+            .child("New group")
     }
 }
 
@@ -545,19 +571,13 @@ fn link_tone(link: &Link) -> Hsla {
     }
 }
 
-fn link_label(state: &AppState) -> SharedString {
-    let source = match state.source() {
-        Source::Mock => "mock",
-        Source::Snapshot => "snapshot",
-        Source::Daemon(_) => "daemon",
-    };
-    let link = match state.link() {
-        Link::Connecting => "connecting".to_string(),
-        Link::Live => "live".to_string(),
-        Link::Reconnecting => "reconnecting".to_string(),
-        Link::Failed(reason) => format!("offline: {reason}"),
-    };
-    SharedString::from(format!("tuclaw · {source} · {link}"))
+fn link_label(state: &AppState) -> Option<SharedString> {
+    match state.link() {
+        Link::Live => None,
+        Link::Connecting => Some(SharedString::new_static("connecting")),
+        Link::Reconnecting => Some(SharedString::new_static("reconnecting")),
+        Link::Failed(reason) => Some(SharedString::from(format!("offline: {reason}"))),
+    }
 }
 
 fn card() -> Div {
@@ -576,11 +596,34 @@ fn card() -> Div {
         ])
 }
 
-fn settings_affordance() -> impl IntoElement {
+fn heading(title: &'static str, detail: String) -> AnyElement {
     div()
-        .p(px(6.))
-        .rounded(px(8.))
-        .child(icon(Glyph::Adjust, px(15.), theme::text_secondary()))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme::text_muted())
+                .child(detail),
+        )
+        .into_any_element()
+}
+
+fn search_button() -> impl IntoElement {
+    button("bar-search")
+        .accessibility_label("Search everything ⌘K")
+        .size(px(28.))
+        .rounded(px(7.))
+        .hover(|style| style.bg(theme::sunken()))
+        .child(icon(Glyph::Search, px(15.), theme::text_secondary()))
 }
 
 #[cfg(test)]
@@ -593,7 +636,8 @@ mod tests {
         CONTENT_INSET, GUTTER, HAIRLINE, Shell, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SIZE, ToggleSidebar,
         link_label, link_tone, traffic_light_position,
     };
-    use crate::state::{AppState, Segment};
+    use crate::agent_settings::Target;
+    use crate::state::{AppState, View};
     use crate::testing::loaded;
 
     fn shell(cx: &mut TestAppContext) -> (Entity<AppState>, &mut VisualTestContext) {
@@ -649,54 +693,45 @@ mod tests {
         assert!(cx.debug_bounds("copy-menu").is_none());
     }
 
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn drawing_the_shell_does_not_panic(cx: &mut TestAppContext) {
         let (state, cx) = shell(cx);
         state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Channel)
+            assert_eq!(state.view(), View::Conversation)
         });
     }
 
     #[gpui::test]
-    fn clicking_the_segments_moves_the_active_one(cx: &mut TestAppContext) {
+    fn the_sidebar_rows_open_their_views_and_a_channel_brings_the_feed_back(
+        cx: &mut TestAppContext,
+    ) {
         let (state, cx) = shell(cx);
-        let agents = cx
-            .debug_bounds("segment-agents")
-            .expect("the agents segment is drawn");
-        cx.simulate_click(agents.center(), Modifiers::default());
-        state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Agents)
-        });
-        let channel = cx
-            .debug_bounds("segment-channel")
-            .expect("the channel segment is drawn");
-        cx.simulate_click(channel.center(), Modifiers::default());
-        state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Channel)
-        });
-    }
-
-    #[gpui::test]
-    fn the_agents_view_replaces_the_feed(cx: &mut TestAppContext) {
-        let (_state, cx) = shell(cx);
         assert!(
             cx.debug_bounds("input-feed").is_some(),
             "the conversation view draws its composer"
         );
-        let agents = cx
-            .debug_bounds("segment-agents")
-            .expect("the agents segment is drawn");
-        cx.simulate_click(agents.center(), Modifiers::default());
-        cx.run_until_parked();
+        click(cx, "sidebar-agents");
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Agents));
         assert!(
             cx.debug_bounds("input-feed").is_none(),
             "the agents view takes the feed's place"
         );
-        let channel = cx
-            .debug_bounds("segment-channel")
-            .expect("the channel segment is drawn");
-        cx.simulate_click(channel.center(), Modifiers::default());
-        cx.run_until_parked();
+        click(cx, "sidebar-automations");
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Automations));
+        click(cx, "sidebar-channels");
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Channels));
+        click(cx, "sidebar-row-General");
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.view(), View::Conversation)
+        });
         assert!(
             cx.debug_bounds("input-feed").is_some(),
             "the feed comes back with the conversation view"
@@ -704,49 +739,120 @@ mod tests {
     }
 
     #[gpui::test]
-    fn there_is_no_direct_segment(cx: &mut TestAppContext) {
+    fn there_are_no_segments_and_one_search_field(cx: &mut TestAppContext) {
         let (_state, cx) = shell(cx);
-        assert!(cx.debug_bounds("segment-channel").is_some());
-        assert!(cx.debug_bounds("segment-agents").is_some());
-        assert!(cx.debug_bounds("segment-direct").is_none());
+        assert!(cx.debug_bounds("segments").is_none());
+        assert!(cx.debug_bounds("segment-channel").is_none());
+        assert!(cx.debug_bounds("sidebar-search").is_none());
+        assert!(cx.debug_bounds("bar-search").is_some());
+        assert!(cx.debug_bounds("bar-agents").is_some());
     }
 
     #[gpui::test]
-    fn the_toolbar_names_the_source_and_the_link(cx: &mut TestAppContext) {
+    fn the_channel_header_lives_in_the_bar(cx: &mut TestAppContext) {
+        let (state, cx) = shell(cx);
+        let card = cx
+            .debug_bounds("content-card")
+            .expect("the content card is drawn");
+        let settings = cx
+            .debug_bounds("feed-channel-settings")
+            .expect("the channel settings chip is drawn");
+        assert!(settings.bottom() <= card.top());
+        click(cx, "feed-channel-settings");
+        state.read_with(cx, |state, _cx| assert!(state.settings().is_some()));
+        click(cx, "sidebar-agents");
+        assert!(cx.debug_bounds("feed-channel-settings").is_none());
+    }
+
+    #[gpui::test]
+    fn the_breadcrumb_opens_the_channels_page_and_the_channel_settings(cx: &mut TestAppContext) {
+        let (state, cx) = shell(cx);
+        assert!(cx.debug_bounds("bar-group").is_none());
+        state.update(cx, |state, cx| state.create_group("Daily".into(), cx));
+        cx.run_until_parked();
+        let (daily, general) = state.read_with(cx, |state, _cx| {
+            (
+                state.groups()[0].id,
+                state.selected().expect("a channel is open"),
+            )
+        });
+        state.update(cx, |state, cx| state.file_channel(general, Some(daily), cx));
+        cx.run_until_parked();
+        click(cx, "bar-channel");
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                state.settings().map(|settings| settings.target),
+                Some(Target::Channel(general))
+            )
+        });
+        click(cx, "bar-channel");
+        state.read_with(cx, |state, _cx| assert!(state.settings().is_none()));
+        click(cx, "bar-group");
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Channels));
+    }
+
+    #[gpui::test]
+    fn an_agent_face_in_the_bar_opens_its_card(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let shell = gpui::AppContext::new(cx, |cx| Shell::new(built, window, cx));
+            gpui_kit::base::Root::new(shell, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-card").is_none());
+        click(cx, "bar-agent-1-trigger");
+        assert!(cx.debug_bounds("agent-card").is_some());
+    }
+
+    #[gpui::test]
+    fn the_new_group_button_lives_on_the_channels_page(cx: &mut TestAppContext) {
+        let (_state, cx) = shell(cx);
+        assert!(cx.debug_bounds("bar-new-group").is_none());
+        click(cx, "sidebar-channels");
+        assert!(cx.debug_bounds("new-group").is_none());
+        click(cx, "bar-new-group");
+        assert!(cx.debug_bounds("new-group").is_some());
+    }
+
+    #[gpui::test]
+    fn a_live_link_is_only_a_dot(cx: &mut TestAppContext) {
         let (state, cx) = shell(cx);
         assert!(cx.debug_bounds("link-status").is_some());
         let label = state.read_with(cx, |state, _cx| link_label(state));
-        assert_eq!(label.as_ref(), "tuclaw · mock · live");
+        assert_eq!(label, None);
     }
 
     #[gpui::test]
-    fn the_segments_start_at_the_content_card(cx: &mut TestAppContext) {
+    fn the_title_starts_inside_the_content_card(cx: &mut TestAppContext) {
         let (_state, cx) = shell(cx);
-        let segments = cx.debug_bounds("segments").expect("the segments are drawn");
+        let title = cx.debug_bounds("bar-title").expect("the title is drawn");
         let card = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
-        assert_eq!(segments.left(), card.left());
+        assert_eq!(title.left(), card.left());
     }
 
     #[gpui::test]
-    fn the_segments_sit_in_the_middle_of_the_toolbar(cx: &mut TestAppContext) {
+    fn the_title_and_the_search_sit_in_the_middle_of_the_toolbar(cx: &mut TestAppContext) {
         let (_state, cx) = shell(cx);
-        let segments = cx.debug_bounds("segments").expect("the segments are drawn");
-        assert_eq!(segments.center().y, px(TOOLBAR_HEIGHT / 2.));
+        let title = cx.debug_bounds("bar-title").expect("the title is drawn");
+        let search = cx.debug_bounds("bar-search").expect("the search is drawn");
+        assert!(title.top() > px(0.) && title.bottom() < px(TOOLBAR_HEIGHT));
+        assert_eq!(search.center().y, px(TOOLBAR_HEIGHT / 2.));
     }
 
     #[gpui::test]
-    fn the_content_card_and_the_search_field_share_a_top_edge(cx: &mut TestAppContext) {
+    fn the_content_card_starts_under_the_toolbar(cx: &mut TestAppContext) {
         let (_state, cx) = shell(cx);
         let card = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
-        let search = cx
-            .debug_bounds("sidebar-search")
-            .expect("the search field is drawn");
-        assert_eq!(card.top(), search.top());
+        let agents = cx
+            .debug_bounds("sidebar-agents")
+            .expect("the agents row is drawn");
         assert_eq!(card.top(), px(TOOLBAR_HEIGHT + HAIRLINE + GUTTER));
+        assert!(agents.top() >= card.top());
     }
 
     #[test]
@@ -765,11 +871,7 @@ mod tests {
         let conversation = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
-        let agents = cx
-            .debug_bounds("segment-agents")
-            .expect("the agents segment is drawn");
-        cx.simulate_click(agents.center(), Modifiers::default());
-        cx.run_until_parked();
+        click(cx, "sidebar-agents");
         let roster = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
@@ -787,7 +889,7 @@ mod tests {
         state.read_with(cx, |state, _cx| {
             assert_eq!(state.sidebar(), SidebarVisibility::Hidden)
         });
-        assert!(cx.debug_bounds("sidebar-search").is_none());
+        assert!(cx.debug_bounds("sidebar-agents").is_none());
         let card = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
@@ -797,25 +899,25 @@ mod tests {
             .expect("the toggle is drawn");
         cx.simulate_click(toggle.center(), Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("sidebar-search").is_some());
+        assert!(cx.debug_bounds("sidebar-agents").is_some());
         let card = cx
             .debug_bounds("content-card")
             .expect("the content card is drawn");
-        let segments = cx.debug_bounds("segments").expect("the segments are drawn");
-        assert_eq!(segments.left(), card.left());
+        let title = cx.debug_bounds("bar-title").expect("the title is drawn");
+        assert_eq!(title.left(), card.left());
     }
 
     #[gpui::test]
-    fn with_the_sidebar_hidden_the_segments_follow_the_toolbar_controls(cx: &mut TestAppContext) {
+    fn with_the_sidebar_hidden_the_title_follows_the_toolbar_controls(cx: &mut TestAppContext) {
         let (state, cx) = shell(cx);
         state.update(cx, |state, cx| state.toggle_sidebar(cx));
         cx.run_until_parked();
         let toggle = cx
             .debug_bounds("sidebar-toggle")
             .expect("the toggle is drawn");
-        let segments = cx.debug_bounds("segments").expect("the segments are drawn");
+        let title = cx.debug_bounds("bar-title").expect("the title is drawn");
         assert!(toggle.left() >= px(GUTTER + CONTENT_INSET + 60.));
-        assert!(segments.left() > toggle.right());
+        assert!(title.left() > toggle.right());
     }
 
     #[gpui::test]

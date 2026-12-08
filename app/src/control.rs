@@ -18,6 +18,49 @@ pub fn button(selector: impl Into<SharedString>) -> Button {
         .cursor_pointer()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Primary,
+    Solid,
+    Outline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Size {
+    Small,
+    Medium,
+    Large,
+}
+
+pub fn action(selector: impl Into<SharedString>, tone: Tone, size: Size) -> Button {
+    let (across, down, radius, text) = match size {
+        Size::Small => (8., 2., 6., 11.5),
+        Size::Medium => (10., 5., 7., 12.),
+        Size::Large => (12., 6., 8., 12.5),
+    };
+    let action = button(selector)
+        .flex_none()
+        .gap(px(5.))
+        .px(px(across))
+        .py(px(down))
+        .rounded(px(radius))
+        .text_size(px(text));
+    match tone {
+        Tone::Primary => action
+            .bg(theme::accent())
+            .text_color(theme::chip_text())
+            .font_weight(FontWeight::SEMIBOLD),
+        Tone::Solid => action
+            .bg(theme::text_primary())
+            .text_color(theme::card())
+            .font_weight(FontWeight::SEMIBOLD),
+        Tone::Outline => action
+            .border_1()
+            .border_color(theme::border())
+            .hover(|style| style.bg(theme::sunken())),
+    }
+}
+
 pub fn row_button(selector: impl Into<SharedString>) -> Button {
     button(selector).justify_start().line_height(phi())
 }
@@ -43,6 +86,7 @@ pub fn segment(selector: &'static str, pressed: bool) -> Toggle {
 
 #[derive(Clone, Copy)]
 pub enum AvatarSize {
+    Stack,
     Row,
     Header,
     Account,
@@ -64,6 +108,7 @@ pub fn avatar(face: Face, size: AvatarSize) -> Avatar {
         picture,
     } = face;
     let (side, radius, text) = match size {
+        AvatarSize::Stack => (20., 6., 8.5),
         AvatarSize::Row => (24., 7., 9.5),
         AvatarSize::Header => (26., 8., 10.),
         AvatarSize::Account => (30., 9., 11.),

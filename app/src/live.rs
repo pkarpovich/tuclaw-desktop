@@ -5,7 +5,7 @@ use serde_json::Value;
 use tuclaw_core::model::Author;
 use tuclaw_core::v3::{Run, RunId, RunState};
 
-use crate::control::button;
+use crate::control::{Size, Tone, action};
 use crate::icon::{Glyph, icon};
 use crate::link;
 use crate::message::{agent_badge, avatar, writer};
@@ -186,18 +186,9 @@ fn stop_button(view: &RunView, on_stop: OnStop) -> Option<impl IntoElement> {
     let RunId(raw) = &run;
     let selector = format!("run-stop-{raw}");
     Some(
-        button(selector)
+        action(selector, Tone::Outline, Size::Small)
             .accessibility_label("Stop the run")
-            .flex_none()
-            .gap(px(5.))
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme::border())
-            .text_size(px(11.5))
             .text_color(theme::text_secondary())
-            .hover(|style| style.bg(theme::sunken()))
             .on_click(move |_event, window, cx| on_stop(&run, window, cx))
             .child(icon(Glyph::Stop, px(10.), theme::text_secondary()))
             .child("Stop"),

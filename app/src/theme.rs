@@ -80,6 +80,18 @@ pub fn accent() -> Hsla {
     rgb(0xb45c3c).into()
 }
 
+pub fn accent_wash() -> Hsla {
+    rgba(0xb45c3c0f).into()
+}
+
+pub fn accent_soft() -> Hsla {
+    rgba(0xb45c3c1f).into()
+}
+
+pub fn scrim() -> Hsla {
+    rgba(0xfffefdd9).into()
+}
+
 pub fn activity() -> Hsla {
     rgb(0x5c6975).into()
 }
@@ -95,4 +107,12 @@ pub fn status_busy() -> Hsla {
 pub fn agent_chip(index: usize) -> Hsla {
     let tones = [rgb(0x6b7663), rgb(0x76605b), rgb(0x5c6975), rgb(0x3e4954)];
     tones[index % tones.len()].into()
+}
+
+pub fn automation_wash() -> Hsla {
+    rgba(0x4ba36a1a).into()
+}
+
+pub fn automation_ink() -> Hsla {
+    rgb(0x3d7f54).into()
 }

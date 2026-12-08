@@ -4,6 +4,7 @@ use gpui::{
 };
 use gpui_kit::base::{Button, Popover};
 use tuclaw_core::model::{Agent, AgentId, AgentStatus, Channel, ChannelId, ChannelKind};
+use tuclaw_core::v3::TaskStatus;
 
 use crate::control::{AvatarSize, Face, avatar, button, row_button};
 use crate::icon::{Glyph, icon};
@@ -35,6 +36,13 @@ struct Row {
     highlight: Highlight,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Agents,
+    Automations,
+    Channels,
+}
+
 #[derive(PartialEq, Eq)]
 enum Highlight {
     On,
@@ -60,69 +68,51 @@ impl Sidebar {
         }
     }
 
-    fn channels_row(
-        &self,
-        channels: usize,
-        highlight: Highlight,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let row = row_frame("sidebar-channels")
+    fn nav_row(&self, nav: Nav, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let (selector, glyph, label, view) = match nav {
+            Nav::Agents => ("sidebar-agents", Glyph::Agents, "Agents", View::Agents),
+            Nav::Automations => (
+                "sidebar-automations",
+                Glyph::Automation,
+                "Automations",
+                View::Automations,
+            ),
+            Nav::Channels => (
+                "sidebar-channels",
+                Glyph::Channels,
+                "Channels",
+                View::Channels,
+            ),
+        };
+        let highlight = if self.state.read(cx).view() == view {
+            Highlight::On
+        } else {
+            Highlight::Off
+        };
+        let row = row_frame(selector)
             .py(px(6.))
-            .on_click(cx.listener(|sidebar, _event, _window, cx| {
-                sidebar
-                    .state
-                    .update(cx, |state, cx| state.open_channels(cx));
+            .on_click(cx.listener(move |sidebar, _event, _window, cx| {
+                sidebar.state.update(cx, |state, cx| match nav {
+                    Nav::Agents => state.activate_segment(Segment::Agents, cx),
+                    Nav::Automations => state.activate_segment(Segment::Automations, cx),
+                    Nav::Channels => state.open_channels(cx),
+                });
             }))
-            .child(icon(Glyph::Channels, px(16.), theme::text_secondary()))
+            .child(icon(glyph, px(16.), theme::text_secondary()))
             .child(
                 div()
                     .font_weight(match highlight {
                         Highlight::On => FontWeight::SEMIBOLD,
                         Highlight::Off => FontWeight::NORMAL,
                     })
-                    .child("Channels"),
+                    .child(label),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(theme::text_muted())
-                    .child(channels.to_string()),
-            );
-        match highlight {
-            Highlight::On => row.bg(theme::selection()),
-            Highlight::Off => row,
-        }
-    }
-
-    fn agents_row(
-        &self,
-        agents: usize,
-        highlight: Highlight,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let row = row_frame("sidebar-agents")
-            .py(px(6.))
-            .on_click(cx.listener(|sidebar, _event, _window, cx| {
-                sidebar
-                    .state
-                    .update(cx, |state, cx| state.activate_segment(Segment::Agents, cx));
-            }))
-            .child(icon(Glyph::Agents, px(16.), theme::text_secondary()))
-            .child(
-                div()
-                    .font_weight(match highlight {
-                        Highlight::On => FontWeight::SEMIBOLD,
-                        Highlight::Off => FontWeight::NORMAL,
-                    })
-                    .child("Agents"),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::text_muted())
-                    .child(agents.to_string()),
+                    .child(count.to_string()),
             );
         match highlight {
             Highlight::On => row.bg(theme::selection()),
@@ -189,6 +179,11 @@ impl Sidebar {
             Highlight::On => element.bg(theme::selection()),
             Highlight::Off => element,
         };
+        let offer = if marked || unread > 0 {
+            Offer::Read
+        } else {
+            Offer::Unread
+        };
         let state = self.state.clone();
         let ChannelId(raw) = channel;
         Popover::new(SharedString::from(format!("sidebar-menu-{raw}")))
@@ -199,10 +194,9 @@ impl Sidebar {
             .content(move |_popover, _window, cx| {
                 let popover = cx.entity();
                 let state = state.clone();
-                let label = if marked {
-                    "Mark as read"
-                } else {
-                    "Mark as unread"
+                let (label, item) = match offer {
+                    Offer::Read => ("Mark as read", format!("sidebar-menu-{raw}-read")),
+                    Offer::Unread => ("Mark as unread", format!("sidebar-menu-{raw}-unread")),
                 };
                 div()
                     .flex()
@@ -214,19 +208,16 @@ impl Sidebar {
                     .border_1()
                     .border_color(theme::border())
                     .child(
-                        row_button(format!("sidebar-menu-{raw}-unread"))
+                        row_button(item)
                             .px(px(10.))
                             .py(px(6.))
                             .rounded(px(6.))
                             .text_size(px(12.5))
                             .hover(|style| style.bg(theme::sunken()))
                             .on_click(move |_event, window, cx| {
-                                state.update(cx, |state, cx| {
-                                    if marked {
-                                        state.clear_unread_mark(channel, cx);
-                                    } else {
-                                        state.mark_unread(channel, cx);
-                                    }
+                                state.update(cx, |state, cx| match offer {
+                                    Offer::Read => state.mark_channel_read(channel, cx),
+                                    Offer::Unread => state.mark_unread(channel, cx),
                                 });
                                 popover.update(cx, |popover, cx| popover.dismiss(window, cx));
                             })
@@ -236,22 +227,33 @@ impl Sidebar {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offer {
+    Read,
+    Unread,
+}
+
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let agents = state.agents().len();
-        let on_agents = match state.view() {
-            View::Agents => Highlight::On,
-            View::Automations => Highlight::Off,
-            View::Conversation => Highlight::Off,
-            View::Channels => Highlight::Off,
-        };
-        let on_channels = match state.view() {
-            View::Channels => Highlight::On,
-            View::Agents => Highlight::Off,
-            View::Automations => Highlight::Off,
-            View::Conversation => Highlight::Off,
-        };
+        let mut agents = 0;
+        for agent in state.agents() {
+            match agent.status {
+                AgentStatus::Idle => agents += 1,
+                AgentStatus::Busy(_) => agents += 1,
+                AgentStatus::Archived => {}
+            }
+        }
+        let mut automations = 0;
+        for task in state.tasks() {
+            match task.status {
+                TaskStatus::Active => automations += 1,
+                TaskStatus::Paused => automations += 1,
+                TaskStatus::Completed => {}
+                TaskStatus::Cancelled => {}
+                TaskStatus::Unknown => {}
+            }
+        }
         let channel_count = state.channels().len();
         let sections = sections(state);
         let footer = footer(&state.people(), self.state.clone());
@@ -265,8 +267,9 @@ impl Render for Sidebar {
             .px(px(6.))
             .pt(px(2.))
             .pb(px(14.))
-            .child(self.agents_row(agents, on_agents, cx))
-            .child(self.channels_row(channel_count, on_channels, cx));
+            .child(self.nav_row(Nav::Agents, agents, cx))
+            .child(self.nav_row(Nav::Automations, automations, cx))
+            .child(self.nav_row(Nav::Channels, channel_count, cx));
         for Section { title, rows: group } in sections {
             if let Some(title) = title {
                 rows = rows.child(section_title(title));
@@ -280,7 +283,6 @@ impl Render for Sidebar {
             .flex_col()
             .size_full()
             .min_h(px(0.))
-            .child(search_field())
             .child(rows)
             .child(footer)
     }
@@ -372,6 +374,7 @@ fn lead_of(people: &People, agent: AgentId) -> Lead {
     let status = match status {
         AgentStatus::Idle => Status::Idle,
         AgentStatus::Busy(_) => Status::Busy,
+        AgentStatus::Archived => Status::Idle,
     };
     Lead::Chip {
         face: Face {
@@ -486,38 +489,6 @@ fn section_title(title: SharedString) -> impl IntoElement {
         .child(title)
 }
 
-fn search_field() -> impl IntoElement {
-    div().flex_none().px(px(6.)).pb(px(8.)).child(
-        div()
-            .id("sidebar-search")
-            .debug_selector(|| "sidebar-search".to_string())
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(32.))
-            .px(px(10.))
-            .rounded(px(9.))
-            .bg(theme::field())
-            .border_1()
-            .border_color(theme::border())
-            .cursor_pointer()
-            .child(icon(Glyph::Search, px(14.), theme::text_label()))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(theme::text_label())
-                    .child("Search everything"),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::text_muted())
-                    .child("⌘K"),
-            ),
-    )
-}
-
 fn footer(people: &People, state: Entity<AppState>) -> Div {
     let Me {
         name,
@@ -586,10 +557,12 @@ fn footer(people: &People, state: Entity<AppState>) -> Div {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use tuclaw_core::model::ChannelId;
+    use tuclaw_core::v3::{self, SurfaceId};
 
     use super::{Highlight, Lead, Section, Sidebar, sections};
-    use crate::state::{AppState, Segment};
-    use crate::testing::loaded;
+    use crate::state::{AppState, Segment, View};
+    use crate::testing::{loaded, play};
 
     fn sidebar(cx: &mut TestAppContext) -> (Entity<AppState>, &mut VisualTestContext) {
         let (_mock, state) = loaded(cx);
@@ -739,14 +712,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_row_menu_reads_a_channel_with_unread_messages_to_its_newest(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        mock.agent_posts(SurfaceId(3), v3::AgentId(2), "The heating is on.");
+        mock.agent_posts(SurfaceId(3), v3::AgentId(2), "The vacuum is done.");
+        play(&mock, cx);
+        let unread = |state: &Entity<AppState>, cx: &mut VisualTestContext| {
+            state.read_with(cx, |state, _cx| {
+                let mut unread = None;
+                for channel in state.channels() {
+                    if channel.id == ChannelId(3) {
+                        unread = Some((channel.unread, channel.marked));
+                    }
+                }
+                unread.expect("Smart Home is listed")
+            })
+        };
+        let built = state.clone();
+        let (_sidebar, cx) = cx.add_window_view(move |_window, cx| Sidebar::new(built, cx));
+        cx.run_until_parked();
+        let (before, _marked) = unread(&state, cx);
+        assert!(before >= 2, "{before} unread");
+        let home = cx
+            .debug_bounds("sidebar-row-Smart Home")
+            .expect("the Smart Home row is drawn");
+        cx.simulate_mouse_down(home.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(home.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sidebar-menu-3-unread").is_none());
+        let item = cx
+            .debug_bounds("sidebar-menu-3-read")
+            .expect("the menu offers mark as read");
+        cx.simulate_click(item.center(), Modifiers::default());
+        mock.pump_control();
+        mock.play_all();
+        cx.run_until_parked();
+        assert_eq!(unread(&state, cx), (0, false));
+    }
+
+    #[gpui::test]
     fn clicking_the_agents_row_activates_the_segment(cx: &mut TestAppContext) {
         let (state, cx) = sidebar(cx);
         let agents = cx
             .debug_bounds("sidebar-agents")
             .expect("the agents row is drawn");
         cx.simulate_click(agents.center(), Modifiers::default());
-        state.read_with(cx, |state, _cx| {
-            assert_eq!(state.active_segment(), Segment::Agents)
-        });
+        state.read_with(cx, |state, _cx| assert_eq!(state.view(), View::Agents));
     }
 }
