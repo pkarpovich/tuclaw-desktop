@@ -4,14 +4,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode, FontWeight,
-    IntoElement, ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render,
-    SharedString, Subscription, Task, Window, canvas, div, list, prelude::*, px,
+    AnyElement, App, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode,
+    FontWeight, IntoElement, KeyBinding, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    Pixels, Render, SharedString, Subscription, Task, Window, actions, canvas, div, list,
+    prelude::*, px,
 };
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 use tuclaw_core::grouping::day_title;
 use tuclaw_core::model::{
-    Agent, AgentId, Channel, ChannelId, ChannelKind, Message, MessageId, Weight,
+    Agent, AgentId, Author, Channel, ChannelId, ChannelKind, Message, MessageId, Weight,
 };
 use tuclaw_core::v3;
 
@@ -20,7 +21,7 @@ use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trig
 use crate::card;
 use crate::chain::{self, Fold as ChainFold};
 use crate::composer::Composer;
-use crate::control::{AvatarSize, Face, avatar, button};
+use crate::control::{AvatarSize, Face, avatar, button, row_button};
 use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
@@ -30,6 +31,7 @@ use crate::message::{
 };
 use crate::people::People;
 use crate::plain;
+use crate::rail::{self, Kind, Mark, Shown as DayShown};
 use crate::runlog::{self, Disclosure, OnDisclose};
 use crate::settings_panel::face_of;
 use crate::state::{AppState, History, StateEvent};
@@ -40,7 +42,18 @@ const SEEN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const QUOTE_LIMIT: usize = 80;
+const QUESTIONS_HEIGHT: f32 = 300.;
+const INDEX_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 use crate::theme;
+
+actions!(feed, [PreviousQuestion, NextQuestion]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("alt-cmd-up", PreviousQuestion, None),
+        KeyBinding::new("alt-cmd-down", NextQuestion, None),
+    ]);
+}
 
 pub struct Feed {
     state: Entity<AppState>,
@@ -58,6 +71,28 @@ pub struct Feed {
     painted: Painted,
     shown: Option<ChannelId>,
     opening: Opening,
+    hover_day: Option<Date>,
+    over_column: bool,
+    over_panel: bool,
+    over_card: bool,
+    index: Index,
+    _collapse: Option<Task<()>>,
+    day_all: Option<Date>,
+}
+
+enum Index {
+    Collapsed,
+    Expanded,
+}
+
+struct DayIndex {
+    days: Vec<rail::Day>,
+    in_view: Option<(Date, Date)>,
+}
+
+struct Track {
+    entries: Vec<Mark>,
+    times: Vec<OffsetDateTime>,
 }
 
 type Painted = Rc<RefCell<HashMap<MessageId, Bounds<Pixels>>>>;
@@ -127,6 +162,7 @@ impl Feed {
                         Opening::Opened => feed.resync(cx),
                     }
                     feed.read_to_newest(cx);
+                    feed.fill_window(cx);
                 }
                 StateEvent::MessageAppended => {
                     let before = feed.items.clone();
@@ -143,7 +179,10 @@ impl Feed {
                     feed.list.remeasure();
                     cx.notify();
                 }
-                StateEvent::OlderLoaded => feed.resync(cx),
+                StateEvent::OlderLoaded => {
+                    feed.resync(cx);
+                    feed.fill_window(cx);
+                }
                 StateEvent::SendFailed(text) => {
                     let text = text.clone();
                     feed.composer
@@ -258,7 +297,363 @@ impl Feed {
             painted: Rc::new(RefCell::new(HashMap::new())),
             shown,
             opening: Opening::Opened,
+            hover_day: None,
+            over_column: false,
+            over_panel: false,
+            over_card: false,
+            index: Index::Collapsed,
+            _collapse: None,
+            day_all: None,
         }
+    }
+
+    fn fill_window(&mut self, cx: &mut Context<Self>) {
+        let start = local::now() - rail::SPAN;
+        let state = self.state.read(cx);
+        let mut oldest = None;
+        for message in state.messages() {
+            oldest = Some(oldest.map_or(message.sent_at, |current: OffsetDateTime| {
+                current.min(message.sent_at)
+            }));
+        }
+        let Some(oldest) = oldest else {
+            return;
+        };
+        if oldest < start {
+            return;
+        }
+        match state.history() {
+            History::More => self.state.update(cx, |state, cx| state.load_older(cx)),
+            History::Unknown => {}
+            History::Loading => {}
+            History::Complete => {}
+        }
+    }
+
+    fn jump_to(&mut self, item: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        self.state
+            .update(cx, |state, _cx| state.set_following(false));
+        cx.notify();
+    }
+
+    fn previous_question(
+        &mut self,
+        _action: &PreviousQuestion,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let top = self.list.logical_scroll_top().item_ix;
+        let mut found = None;
+        for (index, item) in self.items.iter().enumerate() {
+            if index >= top {
+                break;
+            }
+            if is_mine(item) {
+                found = Some(index);
+            }
+        }
+        if let Some(index) = found {
+            self.jump_to(index, cx);
+        }
+    }
+
+    fn next_question(
+        &mut self,
+        _action: &NextQuestion,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let top = self.list.logical_scroll_top().item_ix;
+        for (index, item) in self.items.iter().enumerate() {
+            if index > top && is_mine(item) {
+                self.jump_to(index, cx);
+                return;
+            }
+        }
+    }
+
+    fn days_in_view(&self, times: &[OffsetDateTime]) -> Option<(Date, Date)> {
+        let top = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.viewport_bounds();
+        let mut bottom = top;
+        for index in top..self.items.len() {
+            let Some(bounds) = self.list.bounds_for_item(index) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            bottom = index;
+        }
+        let top_at = times.get(top)?;
+        let bottom_at = times.get(bottom)?;
+        Some((
+            local::local(*top_at).date(),
+            local::local(*bottom_at).date(),
+        ))
+    }
+
+    fn expanded(&self) -> bool {
+        match self.index {
+            Index::Collapsed => false,
+            Index::Expanded => true,
+        }
+    }
+
+    fn pointer_over_index(&self) -> bool {
+        self.over_column || self.over_panel || self.over_card
+    }
+
+    fn index_hovered(&mut self, cx: &mut Context<Self>) {
+        if self.pointer_over_index() {
+            self._collapse = None;
+            self.index = Index::Expanded;
+            cx.notify();
+            return;
+        }
+        self._collapse = Some(cx.spawn(async move |feed, cx| {
+            cx.background_executor().timer(INDEX_GRACE).await;
+            feed.update(cx, |feed, cx| {
+                if feed.pointer_over_index() {
+                    return;
+                }
+                feed.index = Index::Collapsed;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn day_card(
+        &self,
+        day: &rail::Day,
+        index: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let date = day.date;
+        let listed = if self.day_all == Some(date) {
+            rail::Listed::All
+        } else {
+            rail::Listed::First
+        };
+        let (questions, more) = rail::shown_questions(day, listed);
+        let mut rows = div()
+            .id("feed-day-questions")
+            .max_h(px(QUESTIONS_HEIGHT))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+        if day.questions.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_muted())
+                    .child(SharedString::new_static("No questions from you")),
+            );
+        }
+        for question in questions {
+            let item = question.item;
+            rows = rows.child(
+                row_button(SharedString::from(format!("feed-day-question-{item}")))
+                    .w_full()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::sunken()))
+                    .on_click(cx.listener(move |feed, _event, _window, cx| {
+                        feed.jump_to(item, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(58.))
+                            .text_size(px(11.5))
+                            .text_color(theme::text_label())
+                            .child(SharedString::from(local::clock(question.at))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(theme::text_primary())
+                            .child(question.text.clone()),
+                    ),
+            );
+        }
+        if more > 0 {
+            rows = rows.child(
+                row_button("feed-day-more")
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::sunken()))
+                    .text_size(px(11.5))
+                    .text_color(theme::accent())
+                    .on_click(cx.listener(move |feed, _event, _window, cx| {
+                        feed.day_all = Some(date);
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(format!("+{more} more"))),
+            );
+        }
+        let card = div()
+            .w(px(340.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_md()
+            .child(rail::card_header(day))
+            .child(rows);
+        let card = div()
+            .id("feed-day-card")
+            .debug_selector(|| "feed-day-card".to_string())
+            .absolute()
+            .right(px(rail::PANEL))
+            .pr(px(14.))
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_card = *hovered;
+                feed.index_hovered(cx);
+            }))
+            .on_scroll(|_event, _window, cx| cx.stop_propagation())
+            .child(card);
+        let row = index as f32 / count as f32;
+        if index * 2 < count {
+            card.top(gpui::relative(row)).into_any_element()
+        } else {
+            let below = (count - index - 1) as f32 / count as f32;
+            card.bottom(gpui::relative(below)).into_any_element()
+        }
+    }
+
+    fn days(&self, cx: &Context<Self>) -> Option<DayIndex> {
+        let now = local::now();
+        let today = local::local(now).date();
+        let track = track(self.state.read(cx), &self.items, now);
+        let days = rail::days(&track.entries, today);
+        let mut empty = true;
+        for day in &days {
+            if day.messages + day.automations > 0 {
+                empty = false;
+            }
+        }
+        if empty {
+            return None;
+        }
+        let in_view = self.days_in_view(&track.times);
+        Some(DayIndex { days, in_view })
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let DayIndex { days, in_view } = self.days(cx)?;
+        let most = rail::busiest(&days);
+        let mut column = div()
+            .id("feed-days")
+            .debug_selector(|| "feed-days".to_string())
+            .flex()
+            .flex_col()
+            .w(px(rail::COMPACT))
+            .mr(px(8.))
+            .py(px(12.))
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_column = *hovered;
+                feed.index_hovered(cx);
+            }));
+        for day in &days {
+            column = column.child(rail::dot(day, most, shown_in(day.date, in_view)));
+        }
+        Some(column)
+    }
+
+    fn day_panel(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.expanded() {
+            return Vec::new();
+        }
+        let Some(DayIndex { days, in_view }) = self.days(cx) else {
+            return Vec::new();
+        };
+        let today = local::today();
+        let most_hour = rail::busiest_hour(&days);
+        let count = days.len();
+        let mut panel = div()
+            .id("feed-day-panel")
+            .debug_selector(|| "feed-day-panel".to_string())
+            .absolute()
+            .right(px(6.))
+            .top(px(4.))
+            .bottom(px(4.))
+            .w(px(rail::PANEL))
+            .flex()
+            .flex_col()
+            .px(px(6.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_md()
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_panel = *hovered;
+                feed.index_hovered(cx);
+            }));
+        let mut card = None;
+        for (index, day) in days.iter().enumerate() {
+            let date = day.date;
+            let hovered = self.hover_day == Some(date);
+            let mut face = button(SharedString::from(format!("feed-day-{index}")))
+                .size_full()
+                .rounded(px(8.))
+                .child(rail::row_face(
+                    day,
+                    today,
+                    shown_in(date, in_view),
+                    most_hour,
+                ));
+            if hovered {
+                face = face.bg(theme::sunken());
+            }
+            if let Some(first) = day.first {
+                face = face.on_click(cx.listener(move |feed, _event, _window, cx| {
+                    feed.jump_to(first, cx);
+                }));
+            }
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("feed-day-row-{index}")))
+                    .debug_selector(move || format!("feed-day-row-{index}"))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .on_hover(cx.listener(move |feed, hovered: &bool, _window, cx| {
+                        if *hovered && feed.hover_day != Some(date) {
+                            feed.hover_day = Some(date);
+                            feed.day_all = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(face),
+            );
+            if hovered && day.messages + day.automations > 0 {
+                card = Some(self.day_card(day, index, count, cx));
+            }
+        }
+        let mut layers = vec![panel.into_any_element()];
+        if let Some(card) = card {
+            layers.push(card);
+        }
+        layers
     }
 
     fn reveal(&mut self, target: MessageId) {
@@ -682,19 +1077,126 @@ impl Render for Feed {
                 feed.composer
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
             }))
+            .on_action(cx.listener(Self::previous_question))
+            .on_action(cx.listener(Self::next_question))
             .child(
                 div()
                     .relative()
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(self.body(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(self.body(cx)),
+                    )
+                    .children(self.rail(cx))
                     .children(self.pill(cx))
+                    .children(self.day_panel(cx))
                     .children(self.dropping.as_deref().map(files::drop_overlay)),
             )
             .child(self.composer.clone())
     }
+}
+
+fn is_mine(item: &Item) -> bool {
+    let Item::Message(message, _trigger) = item else {
+        return false;
+    };
+    match message.author {
+        Author::User => true,
+        Author::Agent(_) => false,
+        Author::System => false,
+    }
+}
+
+fn shown_in(date: Date, in_view: Option<(Date, Date)>) -> DayShown {
+    if let Some((from, to)) = in_view
+        && date >= from
+        && date <= to
+    {
+        return DayShown::InView;
+    }
+    DayShown::Away
+}
+
+fn track(state: &AppState, items: &[Item], now: OffsetDateTime) -> Track {
+    let mut known = Vec::with_capacity(items.len());
+    for item in items {
+        let at = match item {
+            Item::Message(message, _trigger) => Some(message.sent_at),
+            Item::Failed(row) => Some(row.at),
+            Item::Run(_) => Some(now),
+            Item::Separator(_) => None,
+            Item::Unread(_) => None,
+            Item::Quiet(_) => None,
+        };
+        known.push(at);
+    }
+    let mut times = vec![now; items.len()];
+    let mut next = now;
+    for index in (0..items.len()).rev() {
+        if let Some(at) = known[index] {
+            next = at;
+        }
+        times[index] = next;
+    }
+    let mut entries = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let at = times[index];
+        match item {
+            Item::Separator(_) => {}
+            Item::Unread(_) => {}
+            Item::Run(_) => {}
+            Item::Failed(_) => entries.push(Mark {
+                item: index,
+                at,
+                kind: Kind::Automation,
+                text: SharedString::default(),
+                fresh: false,
+            }),
+            Item::Quiet(_) => entries.push(Mark {
+                item: index,
+                at,
+                kind: Kind::Automation,
+                text: SharedString::default(),
+                fresh: false,
+            }),
+            Item::Message(message, trigger) => {
+                if trigger.is_some() {
+                    entries.push(Mark {
+                        item: index,
+                        at,
+                        kind: Kind::Automation,
+                        text: SharedString::default(),
+                        fresh: false,
+                    });
+                }
+                let (kind, text) = match message.author {
+                    Author::User => (
+                        Kind::Mine,
+                        SharedString::from(plain::plain_text(&crate::message::source(
+                            &message.body,
+                        ))),
+                    ),
+                    Author::Agent(_) => (Kind::Agent, SharedString::default()),
+                    Author::System => (Kind::Agent, SharedString::default()),
+                };
+                entries.push(Mark {
+                    item: index,
+                    at,
+                    kind,
+                    text,
+                    fresh: state.is_fresh(message),
+                });
+            }
+        }
+    }
+    Track { entries, times }
 }
 
 fn items(state: &AppState, now: OffsetDateTime) -> Vec<Item> {
@@ -3177,6 +3679,58 @@ mod tests {
             assert_eq!(feed.list.item_count(), feed.items.len());
             assert_eq!(feed.list.logical_scroll_top().item_ix, feed.items.len());
         });
+    }
+
+    #[gpui::test]
+    fn the_day_index_stays_open_while_the_pointer_crosses_to_the_day_card(cx: &mut TestAppContext) {
+        let mut seed = crate::testing::long_world(0);
+        let now = crate::local::now();
+        for id in 1..=12 {
+            let created = (now - time::Duration::minutes(id * 5))
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("formats");
+            let message = serde_json::json!({
+                "id": 13 - id, "surface_id": 1, "kind": "user", "author": {"kind": "user"},
+                "text": format!("question {id}"), "created_at": created
+            });
+            seed.messages
+                .push(serde_json::from_value(message).expect("message"));
+        }
+        let (_mock, state) = crate::testing::seeded(cx, seed);
+        let built = state.clone();
+        let (_feed, cx) = cx.add_window_view(move |window, cx| Feed::new(built, window, cx));
+        cx.run_until_parked();
+        let none = gpui::Modifiers::default();
+        let column = cx
+            .debug_bounds("feed-days")
+            .expect("the day column is drawn");
+        cx.simulate_mouse_move(column.center(), None, none);
+        cx.run_until_parked();
+        let panel = cx
+            .debug_bounds("feed-day-panel")
+            .expect("hovering the column opens the panel");
+        let today = cx.debug_bounds("feed-day-row-13").expect("today has a row");
+        cx.simulate_mouse_move(today.center(), None, none);
+        cx.run_until_parked();
+        let card = cx
+            .debug_bounds("feed-day-card")
+            .expect("hovering a day opens its card");
+        let gap = gpui::point(panel.left() - gpui::px(4.), today.center().y);
+        cx.simulate_mouse_move(gap, None, none);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_some());
+        assert!(cx.debug_bounds("feed-day-card").is_some());
+        cx.simulate_mouse_move(card.center(), None, none);
+        cx.run_until_parked();
+        let away = gpui::point(card.left() - gpui::px(40.), card.center().y);
+        cx.simulate_mouse_move(away, None, none);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_some());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_none());
+        assert!(cx.debug_bounds("feed-day-card").is_none());
     }
 
     #[test]

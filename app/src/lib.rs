@@ -28,6 +28,7 @@ pub mod picture;
 pub mod pictures;
 pub mod plain;
 pub mod profile_panel;
+pub mod rail;
 pub mod recorder;
 pub mod rich;
 pub mod runlog;
@@ -58,6 +59,7 @@ pub fn run() {
             gpui_kit::init(cx);
             menu::install(cx);
             composer::bind_keys(cx);
+            feed::bind_keys(cx);
             viewer::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
