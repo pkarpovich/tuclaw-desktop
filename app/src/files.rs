@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Div, FontWeight, ImageSource, IntoElement,
-    ObjectFit, PathBuilder, Pixels, SharedString, Window, canvas, div, img, point, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, FontWeight, Image, ImageFormat,
+    ImageSource, IntoElement, ObjectFit, PathBuilder, Pixels, SharedString, Window, canvas, div,
+    img, point, prelude::*, px,
 };
 use tuclaw_core::model::{Attached, AttachedKind, FileId, Message, MessageId};
 
@@ -25,6 +26,30 @@ pub struct Picked {
 }
 
 pub type FileShelf = HashMap<FileId, Remote>;
+
+pub fn pasted(image: &Image) -> Result<Picked, String> {
+    if image.bytes.is_empty() {
+        return Err("The pasted picture is empty".to_string());
+    }
+    if image.bytes.len() > LIMIT {
+        return Err("The pasted picture is over 20 MB".to_string());
+    }
+    let extension = match image.format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    };
+    Ok(Picked {
+        name: format!("Pasted image.{extension}"),
+        bytes: image.bytes.clone(),
+    })
+}
 
 pub type OnOpen = Rc<dyn Fn(Attached, &mut Window, &mut App)>;
 

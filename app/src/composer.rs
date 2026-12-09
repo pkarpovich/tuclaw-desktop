@@ -1,11 +1,11 @@
 use anyhow::Result;
 use gpui::{
-    App, BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, PathPromptOptions, Render, SharedString, Subscription, Window, actions, div,
-    prelude::*, px,
+    App, BoxShadow, ClipboardEntry, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    IntoElement, KeyBinding, PathPromptOptions, Render, SharedString, Subscription, Window,
+    actions, div, prelude::*, px,
 };
 use gpui_kit::base::input::{
-    Enter, Escape, IndentInline, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, Escape, IndentInline, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
 
 use std::path::PathBuf;
@@ -475,6 +475,38 @@ impl Composer {
         true
     }
 
+    fn paste(&mut self, _action: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut pictures = Vec::new();
+        let mut refused = None;
+        for entry in clipboard.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(external) => {
+                    for path in external.paths() {
+                        paths.push(path.clone());
+                    }
+                }
+                ClipboardEntry::Image(image) => match files::pasted(image) {
+                    Ok(picked) => pictures.push(picked),
+                    Err(reason) => refused = Some(reason),
+                },
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if paths.is_empty() && pictures.is_empty() && refused.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        if !paths.is_empty() {
+            self.add_paths(paths, cx);
+            return;
+        }
+        self.take_files((pictures, refused), cx);
+    }
+
     fn up(&mut self, _action: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
         if self.move_highlight(Step::Up, cx) {
             cx.stop_propagation();
@@ -675,6 +707,7 @@ impl Composer {
         let dropping = cx.has_active_drag();
         div()
             .on_action(cx.listener(Self::toggle_talk))
+            .capture_action(cx.listener(Self::paste))
             .capture_action(cx.listener(Self::up))
             .capture_action(cx.listener(Self::down))
             .capture_action(cx.listener(Self::tab))
@@ -1089,6 +1122,50 @@ mod tests {
         ));
         cx.simulate_keystrokes("cmd-v");
         assert_eq!(typed(&composer, cx), "ask лисички со сливками\nи луком");
+    }
+
+    #[gpui::test]
+    fn a_pasted_picture_becomes_an_attachment_not_text(cx: &mut TestAppContext) {
+        let (composer, cx) = mount(cx, Box::new(|_body, _cx| Ok(())));
+        focus(&composer, cx);
+        cx.simulate_input("look ");
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![137, 80, 78, 71]);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&picture));
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(typed(&composer, cx), "look ");
+        let names = composer.read_with(cx, |composer, _cx| {
+            let mut names = Vec::new();
+            for file in &composer.files {
+                names.push(file.name.clone());
+            }
+            names
+        });
+        assert_eq!(names, vec!["Pasted image.png".to_string()]);
+    }
+
+    #[gpui::test]
+    fn a_pasted_file_becomes_an_attachment_not_its_path(cx: &mut TestAppContext) {
+        let (composer, cx) = mount(cx, Box::new(|_body, _cx| Ok(())));
+        focus(&composer, cx);
+        let folder = std::env::temp_dir().join(format!("tuclaw-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a temp folder");
+        let path = folder.join("menu.pdf");
+        std::fs::write(&path, b"%PDF-1.7").expect("a temp file");
+        cx.write_to_clipboard(gpui::ClipboardItem::from(
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![path.clone()].into())),
+        ));
+        cx.simulate_keystrokes("cmd-v");
+        cx.run_until_parked();
+        assert_eq!(typed(&composer, cx), "");
+        let names = composer.read_with(cx, |composer, _cx| {
+            let mut names = Vec::new();
+            for file in &composer.files {
+                names.push(file.name.clone());
+            }
+            names
+        });
+        std::fs::remove_dir_all(&folder).ok();
+        assert_eq!(names, vec!["menu.pdf".to_string()]);
     }
 
     #[gpui::test]
