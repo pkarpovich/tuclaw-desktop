@@ -125,6 +125,21 @@ impl Stage {
         Ok(())
     }
 
+    fn scroll(&mut self, window: AnyWindowHandle, x: f32, y: f32, up: f32) -> Result<(), String> {
+        let event = gpui::ScrollEvent {
+            position: gpui::point(px(x), px(y)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(up))),
+            ..Default::default()
+        };
+        self.cx
+            .update_window(window, |_, window, cx| {
+                window.dispatch_event(gpui::InputEvent::to_platform_input(event), cx);
+            })
+            .map_err(|error| error.to_string())?;
+        self.settle();
+        Ok(())
+    }
+
     fn wait(&mut self, duration: Duration) {
         self.cx.advance_clock(duration);
         self.settle();
@@ -568,7 +583,34 @@ fn selected_text() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-selected-text", shot)])
 }
 
-const SCENES: [(&str, Scene); 14] = [
+fn reading_older() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    stage.scroll(window, 800., 400., 900.)?;
+    let before = stage.shot(window);
+    stage
+        .mock
+        .agent_posts(SurfaceId(1), AgentId(1), "Done, the file is on the NAS.");
+    stage.deliver();
+    let after = stage.shot(window);
+    let mut moved = 0usize;
+    for y in 200..1300 {
+        for x in 600..2500 {
+            if before.get_pixel(x, y) != after.get_pixel(x, y) {
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        return Err(format!(
+            "the feed moved under a reader scrolled up: {moved} pixels changed"
+        ));
+    }
+    Ok(vec![("general-reading-older", after)])
+}
+
+const SCENES: [(&str, Scene); 15] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -583,6 +625,7 @@ const SCENES: [(&str, Scene); 14] = [
     ("many unread", many_unread),
     ("channel settings", channel_settings),
     ("selected text", selected_text),
+    ("reading older", reading_older),
 ];
 
 fn baselines() -> PathBuf {

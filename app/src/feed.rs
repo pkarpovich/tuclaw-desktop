@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
@@ -9,7 +10,9 @@ use gpui::{
 };
 use time::OffsetDateTime;
 use tuclaw_core::grouping::day_title;
-use tuclaw_core::model::{Agent, AgentId, Channel, ChannelKind, Message, MessageId, Weight};
+use tuclaw_core::model::{
+    Agent, AgentId, Channel, ChannelId, ChannelKind, Message, MessageId, Weight,
+};
 use tuclaw_core::v3;
 
 use crate::agent_settings::{Settings, Target};
@@ -53,6 +56,8 @@ pub struct Feed {
     _tick: Task<()>,
     dropping: Option<Vec<String>>,
     painted: Painted,
+    shown: Option<ChannelId>,
+    opening: Opening,
 }
 
 type Painted = Rc<RefCell<HashMap<MessageId, Bounds<Pixels>>>>;
@@ -62,6 +67,7 @@ enum Focus {
     Taken,
 }
 
+#[derive(PartialEq)]
 enum Item {
     Separator(SharedString),
     Message(Box<Message>, Option<FireRow>),
@@ -71,10 +77,14 @@ enum Item {
     Run(RunView),
 }
 
-enum Resync {
-    Reset,
-    Runs,
-    Labels,
+enum Opening {
+    Awaiting,
+    Opened,
+}
+
+struct Changes {
+    splices: Vec<(Range<usize>, usize)>,
+    remeasured: Vec<usize>,
 }
 
 enum Header {
@@ -98,37 +108,42 @@ impl Feed {
             window,
             |feed, _state, event: &StateEvent, window, cx| match event {
                 StateEvent::SelectionChanged => {
-                    feed.resync(Resync::Reset, cx);
+                    if feed.state.read(cx).selected() == feed.shown {
+                        feed.resync(cx);
+                    } else {
+                        feed.open(cx);
+                    }
                     feed.refresh_placeholder(window, cx);
                     feed.focus = Focus::Requested;
                     cx.notify();
                 }
                 StateEvent::MessagesLoaded => {
-                    feed.resync(Resync::Reset, cx);
-                    feed.open_at_unread(cx);
+                    match feed.opening {
+                        Opening::Awaiting => {
+                            feed.rebuild(cx);
+                            feed.opening = Opening::Opened;
+                            feed.open_at_unread(cx);
+                        }
+                        Opening::Opened => feed.resync(cx),
+                    }
                     feed.read_to_newest(cx);
                 }
                 StateEvent::MessageAppended => {
-                    let follow = {
-                        let state = feed.state.read(cx);
-                        state.following()
-                            || state
-                                .messages()
-                                .last()
-                                .is_some_and(|message| message.weight == Weight::Mine)
-                    };
-                    feed.resync(Resync::Reset, cx);
+                    let before = feed.items.clone();
+                    feed.resync(cx);
+                    let follow =
+                        feed.state.read(cx).following() || own_post_arrived(&before, &feed.items);
                     if follow {
                         feed.list.scroll_to_end();
                         feed.read_to_newest(cx);
                     }
                 }
-                StateEvent::RunsChanged => feed.resync(Resync::Runs, cx),
+                StateEvent::RunsChanged => feed.resync(cx),
                 StateEvent::FoldToggled => {
                     feed.list.remeasure();
                     cx.notify();
                 }
-                StateEvent::OlderLoaded => feed.keep_position(cx),
+                StateEvent::OlderLoaded => feed.resync(cx),
                 StateEvent::SendFailed(text) => {
                     let text = text.clone();
                     feed.composer
@@ -139,7 +154,7 @@ impl Feed {
                     feed.composer
                         .update(cx, |composer, cx| composer.mention(mention, window, cx));
                 }
-                StateEvent::TasksLoaded => feed.resync(Resync::Labels, cx),
+                StateEvent::TasksLoaded => feed.resync(cx),
                 StateEvent::ChannelsChanged => {}
                 StateEvent::Alert(_) => {}
                 StateEvent::ReplyStarted => {
@@ -191,6 +206,7 @@ impl Feed {
                 })
                 .ok();
         });
+        let shown = state.read(cx).selected();
         let placeholder = placeholder(state.read(cx));
         let sender = state.clone();
         let composer = cx.new(|cx| {
@@ -239,6 +255,8 @@ impl Feed {
             _tick: tick,
             dropping: None,
             painted: Rc::new(RefCell::new(HashMap::new())),
+            shown,
+            opening: Opening::Opened,
         }
     }
 
@@ -414,63 +432,35 @@ impl Feed {
         });
     }
 
-    fn keep_position(&mut self, cx: &mut Context<Self>) {
-        let ListOffset {
-            item_ix,
-            offset_in_item,
-        } = self.list.logical_scroll_top();
-        let (anchor, offset_in_item) = match anchor_from(&self.items, item_ix) {
-            Some((anchor, moved)) if moved => (Some(anchor), px(0.)),
-            Some((anchor, _)) => (Some(anchor), offset_in_item),
-            None => (None, offset_in_item),
-        };
-        let items = items(self.state.read(cx), local::now());
-        let mut found = None;
-        if let Some(anchor) = anchor {
-            for (index, item) in items.iter().enumerate() {
-                if key(item) == anchor {
-                    found = Some(index);
-                    break;
-                }
-            }
-        }
-        let count = items.len();
-        self.items = Rc::new(items);
-        self.list.reset(count);
-        if let Some(index) = found {
-            self.list.scroll_to(ListOffset {
-                item_ix: index,
-                offset_in_item,
-            });
-        }
-        cx.notify();
-    }
-
     fn read_to_newest(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| state.read_to_newest(cx));
     }
 
-    fn resync(&mut self, resync: Resync, cx: &mut Context<Self>) {
+    fn open(&mut self, cx: &mut Context<Self>) {
+        self.shown = self.state.read(cx).selected();
+        self.opening = Opening::Awaiting;
+        self.rebuild(cx);
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         let items = items(self.state.read(cx), local::now());
-        let before = self.items.len();
-        let first_run = first_run(&items);
+        self.list.reset(items.len());
         self.items = Rc::new(items);
-        match resync {
-            Resync::Reset => self.list.reset(self.items.len()),
-            Resync::Labels => {
-                if self.items.len() == before {
-                    self.list.remeasure();
-                } else {
-                    self.list.reset(self.items.len());
-                }
-            }
-            Resync::Runs => {
-                if self.items.len() == before {
-                    self.list.remeasure_items(first_run..self.items.len());
-                } else {
-                    self.list.reset(self.items.len());
-                }
-            }
+        cx.notify();
+    }
+
+    fn resync(&mut self, cx: &mut Context<Self>) {
+        let items = items(self.state.read(cx), local::now());
+        let Changes {
+            splices,
+            remeasured,
+        } = changes(&self.items, &items);
+        self.items = Rc::new(items);
+        for (range, count) in splices.into_iter().rev() {
+            self.list.splice(range, count);
+        }
+        for index in remeasured {
+            self.list.remeasure_items(index..index + 1);
         }
         cx.notify();
     }
@@ -930,7 +920,7 @@ fn has_message(state: &AppState, id: MessageId) -> bool {
     found
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Separator(SharedString),
     Unread,
@@ -951,49 +941,80 @@ fn key(item: &Item) -> Key {
     }
 }
 
-fn anchor_from(items: &[Item], from: usize) -> Option<(Key, bool)> {
-    for (index, item) in items.iter().enumerate().skip(from) {
-        match item {
-            Item::Message(message, _trigger) => {
-                return Some((Key::Message(message.id), index != from));
-            }
-            Item::Run(run) => return Some((Key::Run(run.id.clone()), index != from)),
-            Item::Failed(row) => {
-                return Some((
-                    Key::Failed(row.task.clone(), row.at.unix_timestamp()),
-                    index != from,
-                ));
-            }
-            Item::Quiet(quiet) => {
-                return Some((Key::Quiet(quiet.first.unix_timestamp()), index != from));
-            }
-            Item::Separator(_) => {}
-            Item::Unread(_) => {}
+fn near_top(event: &ListScrollEvent) -> bool {
+    event.is_scrolled && event.visible_range.start <= PREFETCH
+}
+
+fn newest_message(items: &[Item]) -> Option<&Message> {
+    for item in items.iter().rev() {
+        if let Item::Message(message, _trigger) = item {
+            return Some(message);
         }
     }
     None
 }
 
-fn near_top(event: &ListScrollEvent) -> bool {
-    event.is_scrolled && event.visible_range.start <= PREFETCH
+fn own_post_arrived(old: &[Item], new: &[Item]) -> bool {
+    let Some(newest) = newest_message(new) else {
+        return false;
+    };
+    if newest.weight != Weight::Mine {
+        return false;
+    }
+    match newest_message(old) {
+        Some(before) => before.id != newest.id,
+        None => true,
+    }
 }
 
-fn first_run(items: &[Item]) -> usize {
-    let mut first = items.len();
-    for (index, item) in items.iter().enumerate() {
-        match item {
-            Item::Run(_) => {
-                first = index;
+fn changes(old: &[Item], new: &[Item]) -> Changes {
+    let mut old_keys = HashSet::new();
+    for item in old {
+        old_keys.insert(key(item));
+    }
+    let mut new_keys = HashSet::new();
+    for item in new {
+        new_keys.insert(key(item));
+    }
+    let mut splices = Vec::new();
+    let mut remeasured = Vec::new();
+    let mut at_old = 0;
+    let mut at_new = 0;
+    while at_old < old.len() || at_new < new.len() {
+        if at_old < old.len() && at_new < new.len() && key(&old[at_old]) == key(&new[at_new]) {
+            if old[at_old] != new[at_new] {
+                remeasured.push(at_new);
+            }
+            at_old += 1;
+            at_new += 1;
+            continue;
+        }
+        let from_old = at_old;
+        let from_new = at_new;
+        loop {
+            let old_left = at_old < old.len();
+            let new_left = at_new < new.len();
+            if old_left && new_left && key(&old[at_old]) == key(&new[at_new]) {
                 break;
             }
-            Item::Separator(_) => {}
-            Item::Unread(_) => {}
-            Item::Message(_, _) => {}
-            Item::Failed(_) => {}
-            Item::Quiet(_) => {}
+            if old_left && !new_keys.contains(&key(&old[at_old])) {
+                at_old += 1;
+            } else if new_left && !old_keys.contains(&key(&new[at_new])) {
+                at_new += 1;
+            } else if old_left {
+                at_old += 1;
+            } else if new_left {
+                at_new += 1;
+            } else {
+                break;
+            }
         }
+        splices.push((from_old..at_old, at_new - from_new));
     }
-    first
+    Changes {
+        splices,
+        remeasured,
+    }
 }
 
 fn header(state: &AppState) -> Header {
@@ -1431,7 +1452,7 @@ fn empty_state() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, SharedString, TestAppContext, VisualTestContext};
     use tuclaw_core::model::{AgentId, Author, ChannelId, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
@@ -2937,6 +2958,224 @@ mod tests {
             cx.debug_bounds("voice-7").is_none(),
             "a message without a recording has no player"
         );
+    }
+
+    fn separators(titles: &[&str]) -> Vec<Item> {
+        let mut items = Vec::new();
+        for title in titles {
+            items.push(Item::Separator(SharedString::from(title.to_string())));
+        }
+        items
+    }
+
+    fn spliced(old: &[Item], new: &[Item]) -> Vec<(std::ops::Range<usize>, usize)> {
+        let super::Changes {
+            splices,
+            remeasured,
+        } = super::changes(old, new);
+        assert!(remeasured.is_empty());
+        splices
+    }
+
+    #[test]
+    fn an_appended_item_is_one_splice_at_the_end() {
+        let old = separators(&["a", "b"]);
+        let new = separators(&["a", "b", "c"]);
+        assert_eq!(spliced(&old, &new), vec![(2..2, 1)]);
+    }
+
+    #[test]
+    fn prepended_history_is_one_splice_at_the_start() {
+        let old = separators(&["c", "d"]);
+        let new = separators(&["a", "b", "c", "d"]);
+        assert_eq!(spliced(&old, &new), vec![(0..0, 2)]);
+    }
+
+    #[test]
+    fn a_removed_item_is_spliced_out_where_it_was() {
+        let old = separators(&["a", "b", "c"]);
+        let new = separators(&["a", "c"]);
+        assert_eq!(spliced(&old, &new), vec![(1..2, 0)]);
+    }
+
+    #[test]
+    fn changes_apart_stay_apart_and_leave_the_middle_alone() {
+        let old = separators(&["a", "b", "c"]);
+        let new = separators(&["x", "a", "b", "c", "y"]);
+        assert_eq!(spliced(&old, &new), vec![(0..0, 1), (3..3, 1)]);
+    }
+
+    #[test]
+    fn a_reordered_item_is_removed_and_inserted() {
+        let old = separators(&["a", "b"]);
+        let new = separators(&["b", "a"]);
+        assert_eq!(spliced(&old, &new), vec![(0..1, 0), (2..2, 1)]);
+    }
+
+    #[test]
+    fn an_item_that_changed_in_place_is_remeasured_not_spliced() {
+        let mut old = separators(&["a"]);
+        old.push(Item::Unread(super::Fresh {
+            replies: 1,
+            posts: 0,
+        }));
+        let mut new = separators(&["a"]);
+        new.push(Item::Unread(super::Fresh {
+            replies: 2,
+            posts: 0,
+        }));
+        let super::Changes {
+            splices,
+            remeasured,
+        } = super::changes(&old, &new);
+        assert!(splices.is_empty());
+        assert_eq!(remeasured, vec![1]);
+    }
+
+    fn reading_message_75(
+        cx: &mut TestAppContext,
+        scenario: tuclaw_core::v3::Scenario,
+    ) -> (
+        MockTransport,
+        Entity<AppState>,
+        Entity<Feed>,
+        &mut VisualTestContext,
+    ) {
+        let mut seed = crate::testing::long_world(120);
+        let mut tasks: Vec<tuclaw_core::v3::Task> =
+            serde_json::from_str(include_str!("../../core/testdata/v3/tasks.json")).expect("tasks");
+        for task in &mut tasks {
+            task.surface_id = Some(tuclaw_core::v3::SurfaceId(1));
+        }
+        seed.tasks = tasks;
+        let (mock, state) = crate::testing::seeded_in(cx, seed, scenario);
+        let built = state.clone();
+        let (feed, cx) = cx.add_window_view(move |window, cx| Feed::new(built, window, cx));
+        cx.run_until_parked();
+        feed.update(cx, |feed, _cx| {
+            let mut index = None;
+            for (position, item) in feed.items.iter().enumerate() {
+                if super::key(item) == super::Key::Message(MessageId(75)) {
+                    index = Some(position);
+                }
+            }
+            feed.list.scroll_to(gpui::ListOffset {
+                item_ix: index.expect("message 75 is on the first page"),
+                offset_in_item: gpui::px(4.),
+            });
+        });
+        state.update(cx, |state, _cx| state.set_following(false));
+        cx.run_until_parked();
+        assert_still_reading_message_75(&feed, &state, cx);
+        (mock, state, feed, cx)
+    }
+
+    fn assert_still_reading_message_75(
+        feed: &Entity<Feed>,
+        state: &Entity<AppState>,
+        cx: &mut VisualTestContext,
+    ) {
+        feed.read_with(cx, |feed, _cx| {
+            let gpui::ListOffset {
+                item_ix,
+                offset_in_item,
+            } = feed.list.logical_scroll_top();
+            assert_eq!(
+                feed.items.get(item_ix).map(super::key),
+                Some(super::Key::Message(MessageId(75))),
+                "the feed moved away from the message being read"
+            );
+            assert_eq!(offset_in_item, gpui::px(4.));
+        });
+        state.read_with(cx, |state, _cx| assert!(!state.following()));
+    }
+
+    #[gpui::test]
+    fn an_automation_firing_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        let mut task = None;
+        state.read_with(cx, |state, _cx| {
+            task = state.tasks().first().map(|task| task.id.clone());
+        });
+        let task = task.expect("General has a task");
+        for outcome in [
+            tuclaw_core::v3::Outcome::Skipped,
+            tuclaw_core::v3::Outcome::Failed,
+        ] {
+            mock.fire_task(&task, outcome);
+            while mock.step() {}
+            cx.run_until_parked();
+            assert_still_reading_message_75(&feed, &state, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_post_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        posted_by_jarvis(&mock, &state, cx, "Done, the file is in place.");
+        assert_still_reading_message_75(&feed, &state, cx);
+        let posted = MessageId(last_agent_message(&state, cx));
+        feed.read_with(cx, |feed, _cx| {
+            let Some(Item::Message(message, _trigger)) = feed.items.last() else {
+                panic!("the post is the last item");
+            };
+            assert_eq!(message.id, posted);
+        });
+    }
+
+    #[gpui::test]
+    fn your_own_post_brings_a_scrolled_up_reader_to_the_end(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        state.update(cx, |state, cx| {
+            state
+                .send("Back to the newest.".to_string(), cx)
+                .expect("the post goes out")
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _cx| {
+            assert_eq!(feed.list.logical_scroll_top().item_ix, feed.items.len());
+        });
+    }
+
+    #[gpui::test]
+    fn a_gap_refetch_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(
+            cx,
+            tuclaw_core::v3::Scenario {
+                gap_once: true,
+                unavailable_once: false,
+            },
+        );
+        mock.disconnect_all();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.link(), &crate::state::Link::Live)
+        });
+        assert_still_reading_message_75(&feed, &state, cx);
+    }
+
+    #[gpui::test]
+    fn choosing_another_channel_opens_it_at_its_end(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = feed(cx);
+        cx.run_until_parked();
+        feed.update(cx, |feed, _cx| {
+            feed.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.),
+            })
+        });
+        state.update(cx, |state, _cx| state.set_following(false));
+        let home = channel_named(&state, cx, "Smart Home");
+        state.update(cx, |state, cx| state.select(home, cx));
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _cx| {
+            assert!(!feed.items.is_empty());
+            assert_eq!(feed.list.item_count(), feed.items.len());
+            assert_eq!(feed.list.logical_scroll_top().item_ix, feed.items.len());
+        });
     }
 
     #[test]

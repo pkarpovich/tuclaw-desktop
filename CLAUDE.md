@@ -42,7 +42,7 @@ Public items in `core` carry `///` docs (`rustdoc` skill); `app` items do not.
 
 **`link.rs` is the seam between v3 and the views.** It maps surfaces onto `Channel`, agents onto `Agent` (busy while a live run of theirs is tracked), messages onto `Message` (`Author::System` for notices, the text as one `Span::Text`; the first `voice` attachment becomes `Message::voice` and drops the `[Voice message...]` header line from the transcript), and picks the source from the environment. Views never see a v3 type except the `Run`s of `AppState::live_runs`.
 
-**The link task** (`run_link` in `state.rs`) is the contract's fresh start: connect without `since`, read `hello`, then fetch surfaces, agents and the selected surface's page, then apply every frame in order through `AppState::apply`. A closed socket sets `Link::Reconnecting`, waits `Backoff::next_delay` on `cx.background_executor().timer` (tests `advance_clock` through it), and reconnects with the last seq; a `gap` refetches. Selecting a surface sends `focus` and loads its page. Older history pages in on demand: `AppState::history()` (`Unknown`/`More`/`Loading`/`Complete`, from the page's `has_more`) gates `load_older`, which fetches the 50 messages before the oldest stored id (`Client::messages_before`, `?before=`); the feed's list scroll handler calls it when a user scroll brings an item within `PREFETCH` (3) of the top, and on `OlderLoaded` the feed rebuilds its items and scrolls back to the message that was at the top (or the first message after a top separator), so prepending never moves what the user is reading. Posting appends an optimistic row with a negative local id and a `ClientMessageId`, reconciled by the `202` and by the echoed `message.created`; a failed post removes the row and emits `SendFailed(text)`, which the feed hands back to the composer.
+**The link task** (`run_link` in `state.rs`) is the contract's fresh start: connect without `since`, read `hello`, then fetch surfaces, agents and the selected surface's page, then apply every frame in order through `AppState::apply`. A closed socket sets `Link::Reconnecting`, waits `Backoff::next_delay` on `cx.background_executor().timer` (tests `advance_clock` through it), and reconnects with the last seq; a `gap` refetches. Selecting a surface sends `focus` and loads its page. Older history pages in on demand: `AppState::history()` (`Unknown`/`More`/`Loading`/`Complete`, from the page's `has_more`) gates `load_older`, which fetches the 50 messages before the oldest stored id (`Client::messages_before`, `?before=`); the feed's list scroll handler calls it when a user scroll brings an item within `PREFETCH` (3) of the top, and on `OlderLoaded` the feed resyncs: the older page is one `splice` at the start, which keeps what the user is reading in place. Posting appends an optimistic row with a negative local id and a `ClientMessageId`, reconciled by the `202` and by the echoed `message.created`; a failed post removes the row and emits `SendFailed(text)`, which the feed hands back to the composer.
 
 **GPUI Kit is initialised before anything renders.** `main` and `testing::{mocked, seeded}` call `gpui_kit::init(cx)`, which installs the Kit theme and state `TextView` reads; a test that builds a view rendering Markdown without it panics on the missing global.
 
@@ -80,10 +80,10 @@ fails, the pixels just stop updating.
 
 | event | listener | reaction |
 |---|---|---|
-| `SelectionChanged` | feed | rebuild items, `ListState::reset(count)`, push the new placeholder into the composer |
-| `MessagesLoaded` | feed | rebuild, `reset(count)`, then `open_at_unread`: the `New` divider at the top when the channel has unread messages (following off until the end is in view), else `scroll_to_end()` |
-| `MessageAppended` | feed | rebuild, `reset(count)`, then `scroll_to_end()` |
-| `RunsChanged` | feed | rebuild items; `remeasure_items` over the run rows when the count is unchanged, else `reset(count)` |
+| `SelectionChanged` | feed | another channel: `reset(count)` and wait for its page; the same channel (a gap refetch): resync. Then push the new placeholder into the composer |
+| `MessagesLoaded` | feed | the first page of a channel just opened: `reset(count)`, then `open_at_unread`: the `New` divider at the top when the channel has unread messages (following off until the end is in view), else `scroll_to_end()`; any later page: resync |
+| `MessageAppended` | feed | resync, then `scroll_to_end()` only while following or when the newest message is a new post of the user's own |
+| `RunsChanged`, `TasksLoaded`, `OlderLoaded` | feed | resync |
 | `FoldToggled` | feed | `ListState::remeasure()` - a Thinking fold opened or closed |
 | `SendFailed(text)` | feed | `Composer::restore(text)` |
 | `ChainsChanged` | feed | `ListState::remeasure()` - a chain line appeared, changed or closed |
@@ -96,9 +96,12 @@ Every `match` on `StateEvent` lists all six variants, including the empty arms. 
 but `reset(new_count)` or `splice(range, count)` changes it — `cx.notify()` does not, and the
 `list()` render closure is driven by the stored count, not by the app's data.
 
-So whenever the flattened item sequence changes length — a channel switch, a sent message — the
-owning view must call `reset(count)` **before** any `scroll_to_end()`, or the list indexes past the
-end of the new data and panics. `Feed::resync` is the single place this happens; go through it.
+So whenever the flattened item sequence changes, the owning view must tell the list before any `scroll_to_end()`, or the list indexes past the end of the new data and panics. How it tells it is what keeps a reader in place, because the list's position is an item and an offset in it:
+
+- `reset(count)` forgets the position, and with `ListAlignment::Bottom` that means the end. Only `Feed::open` (another channel) and the first page of that channel use it.
+- Every other change goes through `Feed::resync`: it rebuilds the items, compares them with the previous ones by `Key` (`changes`), and sends one `splice(range, count)` per run of added or removed items and one `remeasure_items` per item whose content changed under the same key, as zed does. A splice above the reader shifts the position with it, so a new message, an automation mark, a run card or a refetched page never moves a user who scrolled up.
+
+A reset on any other event is the bug that dragged a scrolled-up reader to the end every time an automation fired.
 
 The feed's items are an `Rc<Vec<Item>>` rebuilt from `AppState`, because the `list()` closure is
 `FnMut(usize, &mut Window, &mut App)` and never sees the view. Day separators are flattened into the
