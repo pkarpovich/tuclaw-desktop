@@ -123,11 +123,12 @@ impl ChannelPanel {
             None => String::new(),
         };
         let name = cx.new(|cx| {
-            InputState::new(window, cx)
+            control::field(InputState::new(window, cx))
                 .default_value(current)
                 .placeholder("Channel name")
         });
-        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find an agent"));
+        let find =
+            cx.new(|cx| control::field(InputState::new(window, cx)).placeholder("Find an agent"));
         let subscriptions = vec![
             cx.subscribe_in(&name, window, Self::on_name),
             cx.observe(&state, |_panel, _state, cx| cx.notify()),

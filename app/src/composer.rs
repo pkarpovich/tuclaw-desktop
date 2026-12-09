@@ -11,7 +11,7 @@ use gpui_kit::base::input::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::control::{button, row_button};
+use crate::control::{self, button, row_button};
 use crate::files::{self, Picked};
 use crate::icon::{Glyph, icon, spinner};
 use crate::message;
@@ -69,7 +69,7 @@ impl Composer {
     ) -> Composer {
         let placeholder = placeholder.into();
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            control::field(TextareaState::new(window, cx))
                 .auto_grow(1, MAX_ROWS)
                 .submit_on_enter(true)
                 .placeholder(placeholder)

@@ -88,6 +88,10 @@ pub fn accent_soft() -> Hsla {
     rgba(0xb45c3c1f).into()
 }
 
+pub fn text_selection() -> Hsla {
+    rgba(0xb45c3c40).into()
+}
+
 pub fn scrim() -> Hsla {
     rgba(0xfffefdd9).into()
 }

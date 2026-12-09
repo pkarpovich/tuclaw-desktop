@@ -530,7 +530,45 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 13] = [
+fn selected_text() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    stage
+        .cx
+        .update_window(window, |_, window, _cx| window.activate_window())
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            for key in [
+                "h", "e", "l", "l", "o", "space", "t", "h", "e", "r", "e", "cmd-a",
+            ] {
+                let keystroke = gpui::Keystroke::parse(key).expect("the keystroke parses");
+                window.dispatch_keystroke(keystroke, cx);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    let shot = stage.shot(window);
+    let mut tinted = 0usize;
+    let top = shot.height().saturating_sub(240);
+    for (_, y, pixel) in shot.enumerate_pixels() {
+        let Rgba([r, _, b, _]) = *pixel;
+        if y >= top && r >= 220 && r.saturating_sub(b) >= 20 {
+            tinted += 1;
+        }
+    }
+    if tinted < 2000 {
+        return Err(format!(
+            "the selected text in the composer has {tinted} accent-tinted pixels"
+        ));
+    }
+    Ok(vec![("general-selected-text", shot)])
+}
+
+const SCENES: [(&str, Scene); 14] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -544,6 +582,7 @@ const SCENES: [(&str, Scene); 13] = [
     ("dragging files", dragging_files),
     ("many unread", many_unread),
     ("channel settings", channel_settings),
+    ("selected text", selected_text),
 ];
 
 fn baselines() -> PathBuf {
