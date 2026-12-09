@@ -58,6 +58,7 @@ pub fn run() {
             gpui_kit::init(cx);
             menu::install(cx);
             composer::bind_keys(cx);
+            viewer::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

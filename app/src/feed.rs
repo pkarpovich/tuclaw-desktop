@@ -162,6 +162,7 @@ impl Feed {
                     window.focus(&focus, cx);
                 }
                 StateEvent::PictureOpened => {}
+                StateEvent::Reveal(message) => feed.reveal(*message),
                 StateEvent::PicturesLoaded => {
                     feed.list.remeasure();
                     cx.notify();

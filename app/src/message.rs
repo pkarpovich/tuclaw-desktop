@@ -901,19 +901,20 @@ pub fn writer(author: Author, people: &People) -> Writer {
 }
 
 pub fn avatar(writer: &Writer) -> Avatar {
+    control::avatar(face(writer), AvatarSize::Message)
+}
+
+pub fn face(writer: &Writer) -> Face {
     let color = match writer.tone {
         Tone::User => theme::accent(),
         Tone::Agent(index) => theme::agent_chip(index),
         Tone::System => theme::status_idle(),
     };
-    control::avatar(
-        Face {
-            initials: writer.initials.clone(),
-            color,
-            picture: writer.picture.clone(),
-        },
-        AvatarSize::Message,
-    )
+    Face {
+        initials: writer.initials.clone(),
+        color,
+        picture: writer.picture.clone(),
+    }
 }
 
 fn byline(writer: &Writer, sent_at: OffsetDateTime, quick: Option<String>) -> Div {

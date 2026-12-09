@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
-use gpui::{AsyncApp, Context, EventEmitter, Task, WeakEntity};
+use gpui::{AsyncApp, Context, EventEmitter, Pixels, Point, Task, WeakEntity, point, px};
 use time::OffsetDateTime;
 use tuclaw_core::model::{
     Agent, AgentId, Attached, AttachedKind, Author, Channel, ChannelId, Choice, FileId, Message,
@@ -26,7 +26,7 @@ use crate::link::{self, Source};
 use crate::notify::Alert;
 use crate::people::{self, Gallery, Me, People};
 use crate::picture::{self, Upload};
-use crate::pictures::{self, Remote, Shelf, Viewed};
+use crate::pictures::{self, Remote, Shelf, Step, Turn, Viewed, Viewer, ZoomStep};
 use crate::plain;
 use crate::recorder::{self, NoRecorder, Recorder, Take};
 use crate::runlog::{self, Disclosure, RunLog};
@@ -91,6 +91,7 @@ pub enum StateEvent {
     OlderLoaded,
     PicturesLoaded,
     PictureOpened,
+    Reveal(MessageId),
     SendFailed(String),
     Mention(Mention),
     TasksLoaded,
@@ -225,7 +226,7 @@ pub struct AppState {
     arrived: HashSet<MessageId>,
     recorder: Box<dyn Recorder>,
     pictures: Shelf,
-    viewer: Option<Viewed>,
+    viewer: Option<Viewer>,
     cursors: HashMap<ChannelId, MessageId>,
     divider: Option<MessageId>,
     seen: HashSet<MessageId>,
@@ -963,13 +964,167 @@ impl AppState {
         }
     }
 
-    pub fn viewer(&self) -> Option<&Viewed> {
+    pub fn viewer(&self) -> Option<&Viewer> {
         self.viewer.as_ref()
     }
 
     pub fn view_picture(&mut self, viewed: Viewed, cx: &mut Context<Self>) {
-        self.viewer = Some(viewed);
+        let mut message = None;
+        for entry in pictures::gallery(&self.messages) {
+            if entry.viewed.source == viewed.source {
+                message = Some(entry.message);
+                break;
+            }
+        }
+        self.viewer = Some(Viewer::new(viewed, message));
         cx.emit(StateEvent::PictureOpened);
+        cx.notify();
+    }
+
+    fn loaded_picture(&self, source: &pictures::Source) -> Option<Remote> {
+        match source {
+            pictures::Source::Link(url) => self.pictures.get(url).cloned(),
+            pictures::Source::Attachment(attached) => self.files.get(&attached.id).cloned(),
+        }
+    }
+
+    pub fn shown_picture(&self) -> Option<Remote> {
+        let viewer = self.viewer.as_ref()?;
+        if let Some(turned) = &viewer.turned {
+            return Some(Remote::Ready(turned.clone()));
+        }
+        self.loaded_picture(&viewer.viewed.source)
+    }
+
+    fn picture_index(&self, gallery: &[pictures::Entry]) -> Option<usize> {
+        let viewer = self.viewer.as_ref()?;
+        let message = viewer.message?;
+        let mut found = None;
+        for (index, entry) in gallery.iter().enumerate() {
+            if entry.message == message && entry.viewed.source == viewer.viewed.source {
+                found = Some(index);
+                break;
+            }
+        }
+        found
+    }
+
+    pub fn picture_place(&self) -> Option<(usize, usize)> {
+        let gallery = pictures::gallery(&self.messages);
+        let index = self.picture_index(&gallery)?;
+        Some((index + 1, gallery.len()))
+    }
+
+    pub fn step_picture(&mut self, step: Step, cx: &mut Context<Self>) {
+        let gallery = pictures::gallery(&self.messages);
+        let Some(index) = self.picture_index(&gallery) else {
+            return;
+        };
+        let target = match step {
+            Step::Previous => index.checked_sub(1),
+            Step::Next => Some(index + 1),
+        };
+        let Some(entry) = target.and_then(|target| gallery.get(target)) else {
+            return;
+        };
+        self.viewer = Some(Viewer::new(entry.viewed.clone(), Some(entry.message)));
+        cx.notify();
+    }
+
+    pub fn zoom_picture(&mut self, step: ZoomStep, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        viewer.zoom = viewer.zoom.step(step);
+        viewer.pan = point(px(0.), px(0.));
+        cx.notify();
+    }
+
+    pub fn rotate_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        let source = viewer.viewed.source.clone();
+        let turn = viewer.turn.next();
+        let base = self.loaded_picture(&source);
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        viewer.turn = turn;
+        viewer.zoom = pictures::Zoom::FIT;
+        viewer.pan = point(px(0.), px(0.));
+        cx.notify();
+        let Some(Remote::Ready(base)) = base else {
+            return;
+        };
+        match turn {
+            Turn::Up => {
+                viewer.turned = None;
+                return;
+            }
+            Turn::Right => {}
+            Turn::Down => {}
+            Turn::Left => {}
+        }
+        let rotating = cx
+            .background_executor()
+            .spawn(async move { pictures::rotate(&base, turn) });
+        cx.spawn(async move |this, cx| {
+            let turned = rotating.await;
+            this.update(cx, |state, cx| {
+                let Some(viewer) = state.viewer.as_mut() else {
+                    return;
+                };
+                if viewer.viewed.source != source || viewer.turn != turn {
+                    return;
+                }
+                viewer.turned = turned;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn pan_picture(&mut self, by: Point<Pixels>, limit: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        viewer.pan = pictures::clamp(viewer.pan + by, limit);
+        cx.notify();
+    }
+
+    pub fn grab_picture(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        viewer.grab = at;
+        cx.notify();
+    }
+
+    pub fn drag_picture(
+        &mut self,
+        to: Point<Pixels>,
+        limit: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let Some(from) = viewer.grab else {
+            return;
+        };
+        viewer.grab = Some(to);
+        viewer.pan = pictures::clamp(viewer.pan + (to - from), limit);
+        cx.notify();
+    }
+
+    pub fn show_picture_in_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.viewer.as_ref().and_then(|viewer| viewer.message) else {
+            return;
+        };
+        self.viewer = None;
+        cx.emit(StateEvent::Reveal(message));
         cx.notify();
     }
 
