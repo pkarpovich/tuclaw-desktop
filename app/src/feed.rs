@@ -513,7 +513,7 @@ impl Feed {
         };
         let file_opener = self.state.clone();
         let on_open: OnOpen = Rc::new(move |attached, _window, cx| {
-            file_opener.update(cx, |state, cx| state.open_file(attached, cx));
+            file_opener.update(cx, |state, cx| state.open_attachment(attached, cx));
         });
         let stopper = self.state.clone();
         let on_stop: OnStop = Rc::new(move |run, _window, cx| {

@@ -6,7 +6,7 @@ use gpui_kit::base::Dialog;
 
 use crate::control::button;
 use crate::icon::{Glyph, icon};
-use crate::pictures::{Remote, Viewed};
+use crate::pictures::{Remote, Source, Viewed};
 use crate::state::AppState;
 
 const MARGIN: f32 = 48.;
@@ -18,8 +18,12 @@ pub fn viewer(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let Viewed { url, caption } = state.read(cx).viewer()?.clone();
-    let Some(Remote::Ready(shown)) = state.read(cx).pictures().get(&url).cloned() else {
+    let Viewed { source, caption } = state.read(cx).viewer()?.clone();
+    let loaded = match &source {
+        Source::Link(url) => state.read(cx).pictures().get(url).cloned(),
+        Source::Attachment(attached) => state.read(cx).files().get(&attached.id).cloned(),
+    };
+    let Some(Remote::Ready(shown)) = loaded else {
         return None;
     };
     let viewport = window.viewport_size();
@@ -34,7 +38,11 @@ pub fn viewer(
     let height = (natural_height * scale).round();
     let closer = state.clone();
     let dismisser = state.clone();
-    let opened = url.as_str().to_string();
+    let opener = state.clone();
+    let label = match &source {
+        Source::Link(_) => "Open in browser",
+        Source::Attachment(_) => "Open in default app",
+    };
     let mut footer = div()
         .flex()
         .items_center()
@@ -60,8 +68,14 @@ pub fn viewer(
                 .hover(|style| style.bg(hsla(0., 0., 1., 0.2)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla(0., 0., 1., 0.92))
-                .on_click(move |_event, _window, cx| cx.open_url(&opened))
-                .child("Open in browser"),
+                .on_click(move |_event, _window, cx| match &source {
+                    Source::Link(url) => cx.open_url(url.as_str()),
+                    Source::Attachment(attached) => {
+                        let attached = attached.clone();
+                        opener.update(cx, |state, cx| state.open_file(attached, cx));
+                    }
+                })
+                .child(label),
         )
         .child(
             button("viewer-close")
@@ -106,8 +120,10 @@ mod tests {
     use tuclaw_core::model::{Author, MessageId};
     use tuclaw_core::v3::{AgentId, SurfaceId};
 
+    use crate::files::Picked;
     use crate::shell::Shell;
-    use crate::testing::loaded;
+    use crate::state::Draft;
+    use crate::testing::{loaded, play};
 
     const TURTLE: &[u8] = include_bytes!("../../core/testdata/v3/media/avatar_agent.png");
 
@@ -152,6 +168,63 @@ mod tests {
         state.read_with(cx, |state, _cx| assert!(state.viewer().is_none()));
         click(cx, picture);
         click(cx, "viewer-close");
+        assert!(cx.debug_bounds("picture-viewer").is_none());
+    }
+
+    #[gpui::test]
+    fn an_uploaded_picture_opens_in_the_viewer_and_a_file_does_not(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_shell, cx) = cx.add_window_view(move |window, cx| Shell::new(built, window, cx));
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            state
+                .send_draft(
+                    Draft {
+                        body: "look".to_string(),
+                        addressed: None,
+                        files: vec![
+                            Picked {
+                                name: "turtle.png".to_string(),
+                                bytes: TURTLE.to_vec(),
+                            },
+                            Picked {
+                                name: "notes.txt".to_string(),
+                                bytes: b"first line".to_vec(),
+                            },
+                        ],
+                    },
+                    cx,
+                )
+                .expect("the post goes out")
+        });
+        cx.run_until_parked();
+        play(&mock, cx);
+        let (message, picture, notes) = state.read_with(cx, |state, _cx| {
+            let mut found = None;
+            for message in state.messages() {
+                if message.attachments.len() == 2 {
+                    found = Some((
+                        message.id,
+                        message.attachments[0].id,
+                        message.attachments[1].id,
+                    ));
+                }
+            }
+            found.expect("the post arrived with its files")
+        });
+        let MessageId(message) = message;
+        let tuclaw_core::model::FileId(picture) = picture;
+        let tuclaw_core::model::FileId(notes) = notes;
+        let notes: &'static str = format!("message-{message}-file-{notes}").leak();
+        click(cx, notes);
+        assert!(cx.debug_bounds("picture-viewer").is_none());
+        let picture: &'static str = format!("message-{message}-file-{picture}").leak();
+        click(cx, picture);
+        assert!(cx.debug_bounds("picture-viewer").is_some());
+        assert!(cx.debug_bounds("viewer-open").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         assert!(cx.debug_bounds("picture-viewer").is_none());
     }
 }

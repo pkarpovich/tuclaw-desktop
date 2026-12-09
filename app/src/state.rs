@@ -8,8 +8,8 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{AsyncApp, Context, EventEmitter, Task, WeakEntity};
 use time::OffsetDateTime;
 use tuclaw_core::model::{
-    Agent, AgentId, Attached, Author, Channel, ChannelId, Choice, FileId, Message, MessageId,
-    Picture, RecordingId, Span, Voice, Weight,
+    Agent, AgentId, Attached, AttachedKind, Author, Channel, ChannelId, Choice, FileId, Message,
+    MessageId, Picture, RecordingId, Span, Voice, Weight,
 };
 use tuclaw_core::v3::{
     self, Applied, Backoff, ClientFrame, ClientMessageId, Frame, InputAccepted, Post, Run, RunId,
@@ -1201,6 +1201,35 @@ impl AppState {
                 .ok();
             })
             .detach();
+        }
+    }
+
+    pub fn open_attachment(&mut self, attached: Attached, cx: &mut Context<Self>) {
+        match (attached.kind, self.files.get(&attached.id)) {
+            (
+                AttachedKind::Image {
+                    width: _,
+                    height: _,
+                },
+                Some(Remote::Ready(_)),
+            ) => {
+                let caption = files::shown_name(&attached);
+                self.view_picture(
+                    Viewed {
+                        source: pictures::Source::Attachment(attached),
+                        caption,
+                    },
+                    cx,
+                );
+            }
+            (
+                AttachedKind::Image {
+                    width: _,
+                    height: _,
+                },
+                Some(Remote::Loading) | Some(Remote::Failed) | None,
+            ) => self.open_file(attached, cx),
+            (AttachedKind::File, _) => self.open_file(attached, cx),
         }
     }
 

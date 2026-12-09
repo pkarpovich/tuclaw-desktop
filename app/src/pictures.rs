@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
-use tuclaw_core::model::Message;
+use tuclaw_core::model::{Attached, Message};
 use tuclaw_core::v3::PublicUrl;
 
 use crate::message::source;
@@ -36,8 +36,14 @@ pub enum Remote {
 pub type Shelf = HashMap<PublicUrl, Remote>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Link(PublicUrl),
+    Attachment(Attached),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Viewed {
-    pub url: PublicUrl,
+    pub source: Source,
     pub caption: String,
 }
 
