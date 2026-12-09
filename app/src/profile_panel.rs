@@ -5,7 +5,7 @@ use gpui::{
 use gpui_kit::base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 
 use crate::agent_settings::Field;
-use crate::control::{AvatarSize, Face, avatar, button};
+use crate::control::{self, AvatarSize, Face, avatar, button};
 use crate::form::{error_line, field_frame, label, saving_label, upload_failure};
 use crate::icon::{Glyph, icon};
 use crate::link;
@@ -29,12 +29,12 @@ impl ProfilePanel {
     ) -> ProfilePanel {
         let me = state.read(cx).people().me.clone();
         let name = cx.new(|cx| {
-            InputState::new(window, cx)
+            control::field(InputState::new(window, cx))
                 .default_value(me.name.clone())
                 .placeholder("Your name")
         });
         let description = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            control::field(TextareaState::new(window, cx))
                 .auto_grow(3, 8)
                 .default_value(me.description.clone())
                 .placeholder("A few words about you")

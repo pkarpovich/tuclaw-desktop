@@ -88,6 +88,10 @@ pub fn accent_soft() -> Hsla {
     rgba(0xb45c3c1f).into()
 }
 
+pub fn text_selection() -> Hsla {
+    rgba(0xb45c3c40).into()
+}
+
 pub fn scrim() -> Hsla {
     rgba(0xfffefdd9).into()
 }
@@ -115,4 +119,40 @@ pub fn automation_wash() -> Hsla {
 
 pub fn automation_ink() -> Hsla {
     rgb(0x3d7f54).into()
+}
+
+pub fn viewer_scrim() -> Hsla {
+    rgba(0x141311f0).into()
+}
+
+pub fn viewer_bar() -> Hsla {
+    rgba(0x302e2bf5).into()
+}
+
+pub fn viewer_text() -> Hsla {
+    rgb(0xffffff).into()
+}
+
+pub fn viewer_ink() -> Hsla {
+    rgba(0xffffffe0).into()
+}
+
+pub fn viewer_muted() -> Hsla {
+    rgba(0xffffff8c).into()
+}
+
+pub fn viewer_faint() -> Hsla {
+    rgba(0xffffff4d).into()
+}
+
+pub fn viewer_line() -> Hsla {
+    rgba(0xffffff24).into()
+}
+
+pub fn viewer_hover() -> Hsla {
+    rgba(0xffffff1f).into()
+}
+
+pub fn viewer_shadow() -> Hsla {
+    rgba(0x00000059).into()
 }

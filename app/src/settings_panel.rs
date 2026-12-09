@@ -45,13 +45,13 @@ impl SettingsPanel {
             None => (String::new(), String::new()),
         };
         let description = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            control::field(TextareaState::new(window, cx))
                 .auto_grow(2, 6)
                 .default_value(description)
                 .placeholder("What this agent does")
         });
         let model = cx.new(|cx| {
-            InputState::new(window, cx)
+            control::field(InputState::new(window, cx))
                 .default_value(model)
                 .placeholder("default")
         });

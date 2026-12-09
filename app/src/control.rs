@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpui::{
     FontWeight, Hsla, Image, InteractiveElement, ParentElement, SharedString, Styled, phi, px,
 };
+use gpui_kit::base::input::{InputBaseState, InputEditorStyle, InputModeKind};
 use gpui_kit::base::{
     Avatar, AvatarFallback, AvatarImage, Button, Switch, SwitchThumb, Toggle, ToggleGroup,
 };
@@ -160,4 +161,12 @@ pub fn switch(selector: impl Into<SharedString>, checked: bool) -> Switch {
                 .bg(theme::raised())
                 .styles(|styles| styles.checked(|style| style.ml(px(12.)))),
         )
+}
+
+pub fn field<M: InputModeKind>(mut state: InputBaseState<M>) -> InputBaseState<M> {
+    state.set_editor_style(InputEditorStyle {
+        selection: theme::text_selection(),
+        ..InputEditorStyle::default()
+    });
+    state
 }

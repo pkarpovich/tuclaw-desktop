@@ -1,15 +1,19 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode, FontWeight,
-    IntoElement, ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels, Render,
-    SharedString, Subscription, Task, Window, canvas, div, list, prelude::*, px,
+    AnyElement, App, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FollowMode,
+    FontWeight, IntoElement, KeyBinding, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    Pixels, Render, SharedString, Subscription, Task, Window, actions, canvas, div, list,
+    prelude::*, px,
 };
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 use tuclaw_core::grouping::day_title;
-use tuclaw_core::model::{Agent, AgentId, Channel, ChannelKind, Message, MessageId, Weight};
+use tuclaw_core::model::{
+    Agent, AgentId, Author, Channel, ChannelId, ChannelKind, Message, MessageId, Weight,
+};
 use tuclaw_core::v3;
 
 use crate::agent_settings::{Settings, Target};
@@ -17,7 +21,7 @@ use crate::automation::{FireRow, OnTask, Quiet, failed_card, quiet_divider, trig
 use crate::card;
 use crate::chain::{self, Fold as ChainFold};
 use crate::composer::Composer;
-use crate::control::{AvatarSize, Face, avatar, button};
+use crate::control::{AvatarSize, Face, avatar, button, row_button};
 use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
@@ -27,6 +31,7 @@ use crate::message::{
 };
 use crate::people::People;
 use crate::plain;
+use crate::rail::{self, Kind, Mark, Shown as DayShown};
 use crate::runlog::{self, Disclosure, OnDisclose};
 use crate::settings_panel::face_of;
 use crate::state::{AppState, History, StateEvent};
@@ -37,7 +42,18 @@ const SEEN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const QUOTE_LIMIT: usize = 80;
+const QUESTIONS_HEIGHT: f32 = 300.;
+const INDEX_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 use crate::theme;
+
+actions!(feed, [PreviousQuestion, NextQuestion]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("alt-cmd-up", PreviousQuestion, None),
+        KeyBinding::new("alt-cmd-down", NextQuestion, None),
+    ]);
+}
 
 pub struct Feed {
     state: Entity<AppState>,
@@ -53,6 +69,30 @@ pub struct Feed {
     _tick: Task<()>,
     dropping: Option<Vec<String>>,
     painted: Painted,
+    shown: Option<ChannelId>,
+    opening: Opening,
+    hover_day: Option<Date>,
+    over_column: bool,
+    over_panel: bool,
+    over_card: bool,
+    index: Index,
+    _collapse: Option<Task<()>>,
+    day_all: Option<Date>,
+}
+
+enum Index {
+    Collapsed,
+    Expanded,
+}
+
+struct DayIndex {
+    days: Vec<rail::Day>,
+    in_view: Option<(Date, Date)>,
+}
+
+struct Track {
+    entries: Vec<Mark>,
+    times: Vec<OffsetDateTime>,
 }
 
 type Painted = Rc<RefCell<HashMap<MessageId, Bounds<Pixels>>>>;
@@ -62,6 +102,7 @@ enum Focus {
     Taken,
 }
 
+#[derive(PartialEq)]
 enum Item {
     Separator(SharedString),
     Message(Box<Message>, Option<FireRow>),
@@ -71,10 +112,14 @@ enum Item {
     Run(RunView),
 }
 
-enum Resync {
-    Reset,
-    Runs,
-    Labels,
+enum Opening {
+    Awaiting,
+    Opened,
+}
+
+struct Changes {
+    splices: Vec<(Range<usize>, usize)>,
+    remeasured: Vec<usize>,
 }
 
 enum Header {
@@ -98,37 +143,46 @@ impl Feed {
             window,
             |feed, _state, event: &StateEvent, window, cx| match event {
                 StateEvent::SelectionChanged => {
-                    feed.resync(Resync::Reset, cx);
+                    if feed.state.read(cx).selected() == feed.shown {
+                        feed.resync(cx);
+                    } else {
+                        feed.open(cx);
+                    }
                     feed.refresh_placeholder(window, cx);
                     feed.focus = Focus::Requested;
                     cx.notify();
                 }
                 StateEvent::MessagesLoaded => {
-                    feed.resync(Resync::Reset, cx);
-                    feed.open_at_unread(cx);
+                    match feed.opening {
+                        Opening::Awaiting => {
+                            feed.rebuild(cx);
+                            feed.opening = Opening::Opened;
+                            feed.open_at_unread(cx);
+                        }
+                        Opening::Opened => feed.resync(cx),
+                    }
                     feed.read_to_newest(cx);
+                    feed.fill_window(cx);
                 }
                 StateEvent::MessageAppended => {
-                    let follow = {
-                        let state = feed.state.read(cx);
-                        state.following()
-                            || state
-                                .messages()
-                                .last()
-                                .is_some_and(|message| message.weight == Weight::Mine)
-                    };
-                    feed.resync(Resync::Reset, cx);
+                    let before = feed.items.clone();
+                    feed.resync(cx);
+                    let follow =
+                        feed.state.read(cx).following() || own_post_arrived(&before, &feed.items);
                     if follow {
                         feed.list.scroll_to_end();
                         feed.read_to_newest(cx);
                     }
                 }
-                StateEvent::RunsChanged => feed.resync(Resync::Runs, cx),
+                StateEvent::RunsChanged => feed.resync(cx),
                 StateEvent::FoldToggled => {
                     feed.list.remeasure();
                     cx.notify();
                 }
-                StateEvent::OlderLoaded => feed.keep_position(cx),
+                StateEvent::OlderLoaded => {
+                    feed.resync(cx);
+                    feed.fill_window(cx);
+                }
                 StateEvent::SendFailed(text) => {
                     let text = text.clone();
                     feed.composer
@@ -139,7 +193,7 @@ impl Feed {
                     feed.composer
                         .update(cx, |composer, cx| composer.mention(mention, window, cx));
                 }
-                StateEvent::TasksLoaded => feed.resync(Resync::Labels, cx),
+                StateEvent::TasksLoaded => feed.resync(cx),
                 StateEvent::ChannelsChanged => {}
                 StateEvent::Alert(_) => {}
                 StateEvent::ReplyStarted => {
@@ -147,6 +201,7 @@ impl Feed {
                     window.focus(&focus, cx);
                 }
                 StateEvent::PictureOpened => {}
+                StateEvent::Reveal(message) => feed.reveal(*message),
                 StateEvent::PicturesLoaded => {
                     feed.list.remeasure();
                     cx.notify();
@@ -191,6 +246,7 @@ impl Feed {
                 })
                 .ok();
         });
+        let shown = state.read(cx).selected();
         let placeholder = placeholder(state.read(cx));
         let sender = state.clone();
         let composer = cx.new(|cx| {
@@ -239,7 +295,365 @@ impl Feed {
             _tick: tick,
             dropping: None,
             painted: Rc::new(RefCell::new(HashMap::new())),
+            shown,
+            opening: Opening::Opened,
+            hover_day: None,
+            over_column: false,
+            over_panel: false,
+            over_card: false,
+            index: Index::Collapsed,
+            _collapse: None,
+            day_all: None,
         }
+    }
+
+    fn fill_window(&mut self, cx: &mut Context<Self>) {
+        let start = local::now() - rail::SPAN;
+        let state = self.state.read(cx);
+        let mut oldest = None;
+        for message in state.messages() {
+            oldest = Some(oldest.map_or(message.sent_at, |current: OffsetDateTime| {
+                current.min(message.sent_at)
+            }));
+        }
+        let Some(oldest) = oldest else {
+            return;
+        };
+        if oldest < start {
+            return;
+        }
+        match state.history() {
+            History::More => self.state.update(cx, |state, cx| state.load_older(cx)),
+            History::Unknown => {}
+            History::Loading => {}
+            History::Complete => {}
+        }
+    }
+
+    fn jump_to(&mut self, item: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        self.state
+            .update(cx, |state, _cx| state.set_following(false));
+        cx.notify();
+    }
+
+    fn previous_question(
+        &mut self,
+        _action: &PreviousQuestion,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let top = self.list.logical_scroll_top().item_ix;
+        let mut found = None;
+        for (index, item) in self.items.iter().enumerate() {
+            if index >= top {
+                break;
+            }
+            if is_mine(item) {
+                found = Some(index);
+            }
+        }
+        if let Some(index) = found {
+            self.jump_to(index, cx);
+        }
+    }
+
+    fn next_question(
+        &mut self,
+        _action: &NextQuestion,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let top = self.list.logical_scroll_top().item_ix;
+        for (index, item) in self.items.iter().enumerate() {
+            if index > top && is_mine(item) {
+                self.jump_to(index, cx);
+                return;
+            }
+        }
+    }
+
+    fn days_in_view(&self, times: &[OffsetDateTime]) -> Option<(Date, Date)> {
+        let top = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.viewport_bounds();
+        let mut bottom = top;
+        for index in top..self.items.len() {
+            let Some(bounds) = self.list.bounds_for_item(index) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            bottom = index;
+        }
+        let top_at = times.get(top)?;
+        let bottom_at = times.get(bottom)?;
+        Some((
+            local::local(*top_at).date(),
+            local::local(*bottom_at).date(),
+        ))
+    }
+
+    fn expanded(&self) -> bool {
+        match self.index {
+            Index::Collapsed => false,
+            Index::Expanded => true,
+        }
+    }
+
+    fn pointer_over_index(&self) -> bool {
+        self.over_column || self.over_panel || self.over_card
+    }
+
+    fn index_hovered(&mut self, cx: &mut Context<Self>) {
+        if self.pointer_over_index() {
+            self._collapse = None;
+            self.index = Index::Expanded;
+            cx.notify();
+            return;
+        }
+        self._collapse = Some(cx.spawn(async move |feed, cx| {
+            cx.background_executor().timer(INDEX_GRACE).await;
+            feed.update(cx, |feed, cx| {
+                if feed.pointer_over_index() {
+                    return;
+                }
+                feed.index = Index::Collapsed;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn day_card(
+        &self,
+        day: &rail::Day,
+        index: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let date = day.date;
+        let listed = if self.day_all == Some(date) {
+            rail::Listed::All
+        } else {
+            rail::Listed::First
+        };
+        let (questions, more) = rail::shown_questions(day, listed);
+        let mut rows = div()
+            .id("feed-day-questions")
+            .max_h(px(QUESTIONS_HEIGHT))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+        if day.questions.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_muted())
+                    .child(SharedString::new_static("No questions from you")),
+            );
+        }
+        for question in questions {
+            let item = question.item;
+            rows = rows.child(
+                row_button(SharedString::from(format!("feed-day-question-{item}")))
+                    .w_full()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::sunken()))
+                    .on_click(cx.listener(move |feed, _event, _window, cx| {
+                        feed.jump_to(item, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(58.))
+                            .text_size(px(11.5))
+                            .text_color(theme::text_label())
+                            .child(SharedString::from(local::clock(question.at))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(theme::text_primary())
+                            .child(question.text.clone()),
+                    ),
+            );
+        }
+        if more > 0 {
+            rows = rows.child(
+                row_button("feed-day-more")
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::sunken()))
+                    .text_size(px(11.5))
+                    .text_color(theme::accent())
+                    .on_click(cx.listener(move |feed, _event, _window, cx| {
+                        feed.day_all = Some(date);
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(format!("+{more} more"))),
+            );
+        }
+        let card = div()
+            .w(px(340.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_md()
+            .child(rail::card_header(day))
+            .child(rows);
+        let card = div()
+            .id("feed-day-card")
+            .debug_selector(|| "feed-day-card".to_string())
+            .absolute()
+            .right(px(rail::PANEL))
+            .pr(px(14.))
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_card = *hovered;
+                feed.index_hovered(cx);
+            }))
+            .on_scroll(|_event, _window, cx| cx.stop_propagation())
+            .child(card);
+        let row = index as f32 / count as f32;
+        if index * 2 < count {
+            card.top(gpui::relative(row)).into_any_element()
+        } else {
+            let below = (count - index - 1) as f32 / count as f32;
+            card.bottom(gpui::relative(below)).into_any_element()
+        }
+    }
+
+    fn days(&self, cx: &Context<Self>) -> Option<DayIndex> {
+        let now = local::now();
+        let today = local::local(now).date();
+        let track = track(self.state.read(cx), &self.items, now);
+        let days = rail::days(&track.entries, today);
+        let mut empty = true;
+        for day in &days {
+            if day.messages + day.automations > 0 {
+                empty = false;
+            }
+        }
+        if empty {
+            return None;
+        }
+        let in_view = self.days_in_view(&track.times);
+        Some(DayIndex { days, in_view })
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let DayIndex { days, in_view } = self.days(cx)?;
+        let most = rail::busiest(&days);
+        let mut column = div()
+            .id("feed-days")
+            .debug_selector(|| "feed-days".to_string())
+            .flex()
+            .flex_col()
+            .w(px(rail::COMPACT))
+            .mr(px(8.))
+            .py(px(12.))
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_column = *hovered;
+                feed.index_hovered(cx);
+            }));
+        for day in &days {
+            column = column.child(rail::dot(day, most, shown_in(day.date, in_view)));
+        }
+        Some(column)
+    }
+
+    fn day_panel(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.expanded() {
+            return Vec::new();
+        }
+        let Some(DayIndex { days, in_view }) = self.days(cx) else {
+            return Vec::new();
+        };
+        let today = local::today();
+        let most_hour = rail::busiest_hour(&days);
+        let count = days.len();
+        let mut panel = div()
+            .id("feed-day-panel")
+            .debug_selector(|| "feed-day-panel".to_string())
+            .absolute()
+            .right(px(6.))
+            .top(px(4.))
+            .bottom(px(4.))
+            .w(px(rail::PANEL))
+            .flex()
+            .flex_col()
+            .px(px(6.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_md()
+            .on_hover(cx.listener(|feed, hovered: &bool, _window, cx| {
+                feed.over_panel = *hovered;
+                feed.index_hovered(cx);
+            }));
+        let mut card = None;
+        for (index, day) in days.iter().enumerate() {
+            let date = day.date;
+            let hovered = self.hover_day == Some(date);
+            let mut face = button(SharedString::from(format!("feed-day-{index}")))
+                .size_full()
+                .rounded(px(8.))
+                .child(rail::row_face(
+                    day,
+                    today,
+                    shown_in(date, in_view),
+                    most_hour,
+                ));
+            if hovered {
+                face = face.bg(theme::sunken());
+            }
+            if let Some(first) = day.first {
+                face = face.on_click(cx.listener(move |feed, _event, _window, cx| {
+                    feed.jump_to(first, cx);
+                }));
+            }
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("feed-day-row-{index}")))
+                    .debug_selector(move || format!("feed-day-row-{index}"))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .on_hover(cx.listener(move |feed, hovered: &bool, _window, cx| {
+                        if *hovered && feed.hover_day != Some(date) {
+                            feed.hover_day = Some(date);
+                            feed.day_all = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(face),
+            );
+            if hovered && day.messages + day.automations > 0 {
+                card = Some(self.day_card(day, index, count, cx));
+            }
+        }
+        let mut layers = vec![panel.into_any_element()];
+        if let Some(card) = card {
+            layers.push(card);
+        }
+        layers
     }
 
     fn reveal(&mut self, target: MessageId) {
@@ -414,63 +828,35 @@ impl Feed {
         });
     }
 
-    fn keep_position(&mut self, cx: &mut Context<Self>) {
-        let ListOffset {
-            item_ix,
-            offset_in_item,
-        } = self.list.logical_scroll_top();
-        let (anchor, offset_in_item) = match anchor_from(&self.items, item_ix) {
-            Some((anchor, moved)) if moved => (Some(anchor), px(0.)),
-            Some((anchor, _)) => (Some(anchor), offset_in_item),
-            None => (None, offset_in_item),
-        };
-        let items = items(self.state.read(cx), local::now());
-        let mut found = None;
-        if let Some(anchor) = anchor {
-            for (index, item) in items.iter().enumerate() {
-                if key(item) == anchor {
-                    found = Some(index);
-                    break;
-                }
-            }
-        }
-        let count = items.len();
-        self.items = Rc::new(items);
-        self.list.reset(count);
-        if let Some(index) = found {
-            self.list.scroll_to(ListOffset {
-                item_ix: index,
-                offset_in_item,
-            });
-        }
-        cx.notify();
-    }
-
     fn read_to_newest(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| state.read_to_newest(cx));
     }
 
-    fn resync(&mut self, resync: Resync, cx: &mut Context<Self>) {
+    fn open(&mut self, cx: &mut Context<Self>) {
+        self.shown = self.state.read(cx).selected();
+        self.opening = Opening::Awaiting;
+        self.rebuild(cx);
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         let items = items(self.state.read(cx), local::now());
-        let before = self.items.len();
-        let first_run = first_run(&items);
+        self.list.reset(items.len());
         self.items = Rc::new(items);
-        match resync {
-            Resync::Reset => self.list.reset(self.items.len()),
-            Resync::Labels => {
-                if self.items.len() == before {
-                    self.list.remeasure();
-                } else {
-                    self.list.reset(self.items.len());
-                }
-            }
-            Resync::Runs => {
-                if self.items.len() == before {
-                    self.list.remeasure_items(first_run..self.items.len());
-                } else {
-                    self.list.reset(self.items.len());
-                }
-            }
+        cx.notify();
+    }
+
+    fn resync(&mut self, cx: &mut Context<Self>) {
+        let items = items(self.state.read(cx), local::now());
+        let Changes {
+            splices,
+            remeasured,
+        } = changes(&self.items, &items);
+        self.items = Rc::new(items);
+        for (range, count) in splices.into_iter().rev() {
+            self.list.splice(range, count);
+        }
+        for index in remeasured {
+            self.list.remeasure_items(index..index + 1);
         }
         cx.notify();
     }
@@ -523,7 +909,7 @@ impl Feed {
         };
         let file_opener = self.state.clone();
         let on_open: OnOpen = Rc::new(move |attached, _window, cx| {
-            file_opener.update(cx, |state, cx| state.open_file(attached, cx));
+            file_opener.update(cx, |state, cx| state.open_attachment(attached, cx));
         });
         let stopper = self.state.clone();
         let on_stop: OnStop = Rc::new(move |run, _window, cx| {
@@ -691,19 +1077,126 @@ impl Render for Feed {
                 feed.composer
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
             }))
+            .on_action(cx.listener(Self::previous_question))
+            .on_action(cx.listener(Self::next_question))
             .child(
                 div()
                     .relative()
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(self.body(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .child(self.body(cx)),
+                    )
+                    .children(self.rail(cx))
                     .children(self.pill(cx))
+                    .children(self.day_panel(cx))
                     .children(self.dropping.as_deref().map(files::drop_overlay)),
             )
             .child(self.composer.clone())
     }
+}
+
+fn is_mine(item: &Item) -> bool {
+    let Item::Message(message, _trigger) = item else {
+        return false;
+    };
+    match message.author {
+        Author::User => true,
+        Author::Agent(_) => false,
+        Author::System => false,
+    }
+}
+
+fn shown_in(date: Date, in_view: Option<(Date, Date)>) -> DayShown {
+    if let Some((from, to)) = in_view
+        && date >= from
+        && date <= to
+    {
+        return DayShown::InView;
+    }
+    DayShown::Away
+}
+
+fn track(state: &AppState, items: &[Item], now: OffsetDateTime) -> Track {
+    let mut known = Vec::with_capacity(items.len());
+    for item in items {
+        let at = match item {
+            Item::Message(message, _trigger) => Some(message.sent_at),
+            Item::Failed(row) => Some(row.at),
+            Item::Run(_) => Some(now),
+            Item::Separator(_) => None,
+            Item::Unread(_) => None,
+            Item::Quiet(_) => None,
+        };
+        known.push(at);
+    }
+    let mut times = vec![now; items.len()];
+    let mut next = now;
+    for index in (0..items.len()).rev() {
+        if let Some(at) = known[index] {
+            next = at;
+        }
+        times[index] = next;
+    }
+    let mut entries = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let at = times[index];
+        match item {
+            Item::Separator(_) => {}
+            Item::Unread(_) => {}
+            Item::Run(_) => {}
+            Item::Failed(_) => entries.push(Mark {
+                item: index,
+                at,
+                kind: Kind::Automation,
+                text: SharedString::default(),
+                fresh: false,
+            }),
+            Item::Quiet(_) => entries.push(Mark {
+                item: index,
+                at,
+                kind: Kind::Automation,
+                text: SharedString::default(),
+                fresh: false,
+            }),
+            Item::Message(message, trigger) => {
+                if trigger.is_some() {
+                    entries.push(Mark {
+                        item: index,
+                        at,
+                        kind: Kind::Automation,
+                        text: SharedString::default(),
+                        fresh: false,
+                    });
+                }
+                let (kind, text) = match message.author {
+                    Author::User => (
+                        Kind::Mine,
+                        SharedString::from(plain::plain_text(&crate::message::source(
+                            &message.body,
+                        ))),
+                    ),
+                    Author::Agent(_) => (Kind::Agent, SharedString::default()),
+                    Author::System => (Kind::Agent, SharedString::default()),
+                };
+                entries.push(Mark {
+                    item: index,
+                    at,
+                    kind,
+                    text,
+                    fresh: state.is_fresh(message),
+                });
+            }
+        }
+    }
+    Track { entries, times }
 }
 
 fn items(state: &AppState, now: OffsetDateTime) -> Vec<Item> {
@@ -930,7 +1423,7 @@ fn has_message(state: &AppState, id: MessageId) -> bool {
     found
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Separator(SharedString),
     Unread,
@@ -951,49 +1444,80 @@ fn key(item: &Item) -> Key {
     }
 }
 
-fn anchor_from(items: &[Item], from: usize) -> Option<(Key, bool)> {
-    for (index, item) in items.iter().enumerate().skip(from) {
-        match item {
-            Item::Message(message, _trigger) => {
-                return Some((Key::Message(message.id), index != from));
-            }
-            Item::Run(run) => return Some((Key::Run(run.id.clone()), index != from)),
-            Item::Failed(row) => {
-                return Some((
-                    Key::Failed(row.task.clone(), row.at.unix_timestamp()),
-                    index != from,
-                ));
-            }
-            Item::Quiet(quiet) => {
-                return Some((Key::Quiet(quiet.first.unix_timestamp()), index != from));
-            }
-            Item::Separator(_) => {}
-            Item::Unread(_) => {}
+fn near_top(event: &ListScrollEvent) -> bool {
+    event.is_scrolled && event.visible_range.start <= PREFETCH
+}
+
+fn newest_message(items: &[Item]) -> Option<&Message> {
+    for item in items.iter().rev() {
+        if let Item::Message(message, _trigger) = item {
+            return Some(message);
         }
     }
     None
 }
 
-fn near_top(event: &ListScrollEvent) -> bool {
-    event.is_scrolled && event.visible_range.start <= PREFETCH
+fn own_post_arrived(old: &[Item], new: &[Item]) -> bool {
+    let Some(newest) = newest_message(new) else {
+        return false;
+    };
+    if newest.weight != Weight::Mine {
+        return false;
+    }
+    match newest_message(old) {
+        Some(before) => before.id != newest.id,
+        None => true,
+    }
 }
 
-fn first_run(items: &[Item]) -> usize {
-    let mut first = items.len();
-    for (index, item) in items.iter().enumerate() {
-        match item {
-            Item::Run(_) => {
-                first = index;
+fn changes(old: &[Item], new: &[Item]) -> Changes {
+    let mut old_keys = HashSet::new();
+    for item in old {
+        old_keys.insert(key(item));
+    }
+    let mut new_keys = HashSet::new();
+    for item in new {
+        new_keys.insert(key(item));
+    }
+    let mut splices = Vec::new();
+    let mut remeasured = Vec::new();
+    let mut at_old = 0;
+    let mut at_new = 0;
+    while at_old < old.len() || at_new < new.len() {
+        if at_old < old.len() && at_new < new.len() && key(&old[at_old]) == key(&new[at_new]) {
+            if old[at_old] != new[at_new] {
+                remeasured.push(at_new);
+            }
+            at_old += 1;
+            at_new += 1;
+            continue;
+        }
+        let from_old = at_old;
+        let from_new = at_new;
+        loop {
+            let old_left = at_old < old.len();
+            let new_left = at_new < new.len();
+            if old_left && new_left && key(&old[at_old]) == key(&new[at_new]) {
                 break;
             }
-            Item::Separator(_) => {}
-            Item::Unread(_) => {}
-            Item::Message(_, _) => {}
-            Item::Failed(_) => {}
-            Item::Quiet(_) => {}
+            if old_left && !new_keys.contains(&key(&old[at_old])) {
+                at_old += 1;
+            } else if new_left && !old_keys.contains(&key(&new[at_new])) {
+                at_new += 1;
+            } else if old_left {
+                at_old += 1;
+            } else if new_left {
+                at_new += 1;
+            } else {
+                break;
+            }
         }
+        splices.push((from_old..at_old, at_new - from_new));
     }
-    first
+    Changes {
+        splices,
+        remeasured,
+    }
 }
 
 fn header(state: &AppState) -> Header {
@@ -1431,7 +1955,7 @@ fn empty_state() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, SharedString, TestAppContext, VisualTestContext};
     use tuclaw_core::model::{AgentId, Author, ChannelId, MessageId, Span};
     use tuclaw_core::v3::MockTransport;
 
@@ -2937,6 +3461,276 @@ mod tests {
             cx.debug_bounds("voice-7").is_none(),
             "a message without a recording has no player"
         );
+    }
+
+    fn separators(titles: &[&str]) -> Vec<Item> {
+        let mut items = Vec::new();
+        for title in titles {
+            items.push(Item::Separator(SharedString::from(title.to_string())));
+        }
+        items
+    }
+
+    fn spliced(old: &[Item], new: &[Item]) -> Vec<(std::ops::Range<usize>, usize)> {
+        let super::Changes {
+            splices,
+            remeasured,
+        } = super::changes(old, new);
+        assert!(remeasured.is_empty());
+        splices
+    }
+
+    #[test]
+    fn an_appended_item_is_one_splice_at_the_end() {
+        let old = separators(&["a", "b"]);
+        let new = separators(&["a", "b", "c"]);
+        assert_eq!(spliced(&old, &new), vec![(2..2, 1)]);
+    }
+
+    #[test]
+    fn prepended_history_is_one_splice_at_the_start() {
+        let old = separators(&["c", "d"]);
+        let new = separators(&["a", "b", "c", "d"]);
+        assert_eq!(spliced(&old, &new), vec![(0..0, 2)]);
+    }
+
+    #[test]
+    fn a_removed_item_is_spliced_out_where_it_was() {
+        let old = separators(&["a", "b", "c"]);
+        let new = separators(&["a", "c"]);
+        assert_eq!(spliced(&old, &new), vec![(1..2, 0)]);
+    }
+
+    #[test]
+    fn changes_apart_stay_apart_and_leave_the_middle_alone() {
+        let old = separators(&["a", "b", "c"]);
+        let new = separators(&["x", "a", "b", "c", "y"]);
+        assert_eq!(spliced(&old, &new), vec![(0..0, 1), (3..3, 1)]);
+    }
+
+    #[test]
+    fn a_reordered_item_is_removed_and_inserted() {
+        let old = separators(&["a", "b"]);
+        let new = separators(&["b", "a"]);
+        assert_eq!(spliced(&old, &new), vec![(0..1, 0), (2..2, 1)]);
+    }
+
+    #[test]
+    fn an_item_that_changed_in_place_is_remeasured_not_spliced() {
+        let mut old = separators(&["a"]);
+        old.push(Item::Unread(super::Fresh {
+            replies: 1,
+            posts: 0,
+        }));
+        let mut new = separators(&["a"]);
+        new.push(Item::Unread(super::Fresh {
+            replies: 2,
+            posts: 0,
+        }));
+        let super::Changes {
+            splices,
+            remeasured,
+        } = super::changes(&old, &new);
+        assert!(splices.is_empty());
+        assert_eq!(remeasured, vec![1]);
+    }
+
+    fn reading_message_75(
+        cx: &mut TestAppContext,
+        scenario: tuclaw_core::v3::Scenario,
+    ) -> (
+        MockTransport,
+        Entity<AppState>,
+        Entity<Feed>,
+        &mut VisualTestContext,
+    ) {
+        let mut seed = crate::testing::long_world(120);
+        let mut tasks: Vec<tuclaw_core::v3::Task> =
+            serde_json::from_str(include_str!("../../core/testdata/v3/tasks.json")).expect("tasks");
+        for task in &mut tasks {
+            task.surface_id = Some(tuclaw_core::v3::SurfaceId(1));
+        }
+        seed.tasks = tasks;
+        let (mock, state) = crate::testing::seeded_in(cx, seed, scenario);
+        let built = state.clone();
+        let (feed, cx) = cx.add_window_view(move |window, cx| Feed::new(built, window, cx));
+        cx.run_until_parked();
+        feed.update(cx, |feed, _cx| {
+            let mut index = None;
+            for (position, item) in feed.items.iter().enumerate() {
+                if super::key(item) == super::Key::Message(MessageId(75)) {
+                    index = Some(position);
+                }
+            }
+            feed.list.scroll_to(gpui::ListOffset {
+                item_ix: index.expect("message 75 is on the first page"),
+                offset_in_item: gpui::px(4.),
+            });
+        });
+        state.update(cx, |state, _cx| state.set_following(false));
+        cx.run_until_parked();
+        assert_still_reading_message_75(&feed, &state, cx);
+        (mock, state, feed, cx)
+    }
+
+    fn assert_still_reading_message_75(
+        feed: &Entity<Feed>,
+        state: &Entity<AppState>,
+        cx: &mut VisualTestContext,
+    ) {
+        feed.read_with(cx, |feed, _cx| {
+            let gpui::ListOffset {
+                item_ix,
+                offset_in_item,
+            } = feed.list.logical_scroll_top();
+            assert_eq!(
+                feed.items.get(item_ix).map(super::key),
+                Some(super::Key::Message(MessageId(75))),
+                "the feed moved away from the message being read"
+            );
+            assert_eq!(offset_in_item, gpui::px(4.));
+        });
+        state.read_with(cx, |state, _cx| assert!(!state.following()));
+    }
+
+    #[gpui::test]
+    fn an_automation_firing_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        let mut task = None;
+        state.read_with(cx, |state, _cx| {
+            task = state.tasks().first().map(|task| task.id.clone());
+        });
+        let task = task.expect("General has a task");
+        for outcome in [
+            tuclaw_core::v3::Outcome::Skipped,
+            tuclaw_core::v3::Outcome::Failed,
+        ] {
+            mock.fire_task(&task, outcome);
+            while mock.step() {}
+            cx.run_until_parked();
+            assert_still_reading_message_75(&feed, &state, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_post_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        posted_by_jarvis(&mock, &state, cx, "Done, the file is in place.");
+        assert_still_reading_message_75(&feed, &state, cx);
+        let posted = MessageId(last_agent_message(&state, cx));
+        feed.read_with(cx, |feed, _cx| {
+            let Some(Item::Message(message, _trigger)) = feed.items.last() else {
+                panic!("the post is the last item");
+            };
+            assert_eq!(message.id, posted);
+        });
+    }
+
+    #[gpui::test]
+    fn your_own_post_brings_a_scrolled_up_reader_to_the_end(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = reading_message_75(cx, tuclaw_core::v3::Scenario::default());
+        state.update(cx, |state, cx| {
+            state
+                .send("Back to the newest.".to_string(), cx)
+                .expect("the post goes out")
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _cx| {
+            assert_eq!(feed.list.logical_scroll_top().item_ix, feed.items.len());
+        });
+    }
+
+    #[gpui::test]
+    fn a_gap_refetch_leaves_a_scrolled_up_reader_in_place(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = reading_message_75(
+            cx,
+            tuclaw_core::v3::Scenario {
+                gap_once: true,
+                unavailable_once: false,
+            },
+        );
+        mock.disconnect_all();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.link(), &crate::state::Link::Live)
+        });
+        assert_still_reading_message_75(&feed, &state, cx);
+    }
+
+    #[gpui::test]
+    fn choosing_another_channel_opens_it_at_its_end(cx: &mut TestAppContext) {
+        let (_mock, state, feed, cx) = feed(cx);
+        cx.run_until_parked();
+        feed.update(cx, |feed, _cx| {
+            feed.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.),
+            })
+        });
+        state.update(cx, |state, _cx| state.set_following(false));
+        let home = channel_named(&state, cx, "Smart Home");
+        state.update(cx, |state, cx| state.select(home, cx));
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _cx| {
+            assert!(!feed.items.is_empty());
+            assert_eq!(feed.list.item_count(), feed.items.len());
+            assert_eq!(feed.list.logical_scroll_top().item_ix, feed.items.len());
+        });
+    }
+
+    #[gpui::test]
+    fn the_day_index_stays_open_while_the_pointer_crosses_to_the_day_card(cx: &mut TestAppContext) {
+        let mut seed = crate::testing::long_world(0);
+        let now = crate::local::now();
+        for id in 1..=12 {
+            let created = (now - time::Duration::minutes(id * 5))
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("formats");
+            let message = serde_json::json!({
+                "id": 13 - id, "surface_id": 1, "kind": "user", "author": {"kind": "user"},
+                "text": format!("question {id}"), "created_at": created
+            });
+            seed.messages
+                .push(serde_json::from_value(message).expect("message"));
+        }
+        let (_mock, state) = crate::testing::seeded(cx, seed);
+        let built = state.clone();
+        let (_feed, cx) = cx.add_window_view(move |window, cx| Feed::new(built, window, cx));
+        cx.run_until_parked();
+        let none = gpui::Modifiers::default();
+        let column = cx
+            .debug_bounds("feed-days")
+            .expect("the day column is drawn");
+        cx.simulate_mouse_move(column.center(), None, none);
+        cx.run_until_parked();
+        let panel = cx
+            .debug_bounds("feed-day-panel")
+            .expect("hovering the column opens the panel");
+        let today = cx.debug_bounds("feed-day-row-13").expect("today has a row");
+        cx.simulate_mouse_move(today.center(), None, none);
+        cx.run_until_parked();
+        let card = cx
+            .debug_bounds("feed-day-card")
+            .expect("hovering a day opens its card");
+        let gap = gpui::point(panel.left() - gpui::px(4.), today.center().y);
+        cx.simulate_mouse_move(gap, None, none);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_some());
+        assert!(cx.debug_bounds("feed-day-card").is_some());
+        cx.simulate_mouse_move(card.center(), None, none);
+        cx.run_until_parked();
+        let away = gpui::point(card.left() - gpui::px(40.), card.center().y);
+        cx.simulate_mouse_move(away, None, none);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_some());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("feed-day-panel").is_none());
+        assert!(cx.debug_bounds("feed-day-card").is_none());
     }
 
     #[test]

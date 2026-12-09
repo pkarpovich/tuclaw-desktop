@@ -125,6 +125,21 @@ impl Stage {
         Ok(())
     }
 
+    fn scroll(&mut self, window: AnyWindowHandle, x: f32, y: f32, up: f32) -> Result<(), String> {
+        let event = gpui::ScrollEvent {
+            position: gpui::point(px(x), px(y)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(up))),
+            ..Default::default()
+        };
+        self.cx
+            .update_window(window, |_, window, cx| {
+                window.dispatch_event(gpui::InputEvent::to_platform_input(event), cx);
+            })
+            .map_err(|error| error.to_string())?;
+        self.settle();
+        Ok(())
+    }
+
     fn wait(&mut self, duration: Duration) {
         self.cx.advance_clock(duration);
         self.settle();
@@ -530,7 +545,72 @@ fn reply_and_mention() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 13] = [
+fn selected_text() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    stage
+        .cx
+        .update_window(window, |_, window, _cx| window.activate_window())
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            for key in [
+                "h", "e", "l", "l", "o", "space", "t", "h", "e", "r", "e", "cmd-a",
+            ] {
+                let keystroke = gpui::Keystroke::parse(key).expect("the keystroke parses");
+                window.dispatch_keystroke(keystroke, cx);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    let shot = stage.shot(window);
+    let mut tinted = 0usize;
+    let top = shot.height().saturating_sub(240);
+    for (_, y, pixel) in shot.enumerate_pixels() {
+        let Rgba([r, _, b, _]) = *pixel;
+        if y >= top && r >= 220 && r.saturating_sub(b) >= 20 {
+            tinted += 1;
+        }
+    }
+    if tinted < 2000 {
+        return Err(format!(
+            "the selected text in the composer has {tinted} accent-tinted pixels"
+        ));
+    }
+    Ok(vec![("general-selected-text", shot)])
+}
+
+fn reading_older() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    stage.scroll(window, 800., 400., 900.)?;
+    let before = stage.shot(window);
+    stage
+        .mock
+        .agent_posts(SurfaceId(1), AgentId(1), "Done, the file is on the NAS.");
+    stage.deliver();
+    let after = stage.shot(window);
+    let mut moved = 0usize;
+    for y in 200..1300 {
+        for x in 600..2500 {
+            if before.get_pixel(x, y) != after.get_pixel(x, y) {
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        return Err(format!(
+            "the feed moved under a reader scrolled up: {moved} pixels changed"
+        ));
+    }
+    Ok(vec![("general-reading-older", after)])
+}
+
+const SCENES: [(&str, Scene); 15] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -544,6 +624,8 @@ const SCENES: [(&str, Scene); 13] = [
     ("dragging files", dragging_files),
     ("many unread", many_unread),
     ("channel settings", channel_settings),
+    ("selected text", selected_text),
+    ("reading older", reading_older),
 ];
 
 fn baselines() -> PathBuf {
