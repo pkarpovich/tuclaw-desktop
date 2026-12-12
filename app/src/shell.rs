@@ -65,8 +65,15 @@ pub struct Shell {
     settings: Option<SlotPanel>,
     copy_menu: Option<CopyMenu>,
     viewer_focus: FocusHandle,
+    titlebar: Titlebar,
     _observation: Subscription,
     _events: Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Titlebar {
+    Shown,
+    Hidden,
 }
 
 impl Shell {
@@ -79,6 +86,7 @@ impl Shell {
                 StateEvent::PictureOpened => {
                     window.focus(&shell.viewer_focus, cx);
                 }
+                StateEvent::Reveal(_) => {}
                 StateEvent::SelectionChanged => {}
                 StateEvent::MessagesLoaded => {}
                 StateEvent::MessageAppended => {}
@@ -116,9 +124,28 @@ impl Shell {
             settings: None,
             copy_menu: None,
             viewer_focus: cx.focus_handle(),
+            titlebar: Titlebar::Shown,
             _observation: observation,
             _events: events,
         }
+    }
+
+    fn sync_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = match self.state.read(cx).viewer() {
+            Some(_) => Titlebar::Hidden,
+            None => Titlebar::Shown,
+        };
+        if wanted == self.titlebar {
+            return;
+        }
+        self.titlebar = wanted;
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(match wanted {
+            Titlebar::Shown => true,
+            Titlebar::Hidden => false,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
     }
 
     fn sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -468,6 +495,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_settings(window, cx);
+        self.sync_titlebar(window, cx);
         let body = self.body(cx);
         let mut columns = div()
             .flex()
@@ -639,6 +667,34 @@ mod tests {
     use crate::agent_settings::Target;
     use crate::state::{AppState, View};
     use crate::testing::loaded;
+
+    #[gpui::test]
+    fn the_window_titlebar_hides_while_a_picture_is_open(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let built = state.clone();
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(built, window, cx));
+        cx.run_until_parked();
+        let titlebar = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+            shell.read_with(cx, |shell, _cx| shell.titlebar)
+        };
+        assert_eq!(titlebar(&shell, cx), super::Titlebar::Shown);
+        let url = tuclaw_core::v3::PublicUrl::parse("https://media.example.test/turtle.png")
+            .expect("an https url");
+        state.update(cx, |state, cx| {
+            state.view_picture(
+                crate::pictures::Viewed {
+                    source: crate::pictures::Source::Link(url),
+                    caption: "A turtle".to_string(),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(titlebar(&shell, cx), super::Titlebar::Hidden);
+        state.update(cx, |state, cx| state.close_picture(cx));
+        cx.run_until_parked();
+        assert_eq!(titlebar(&shell, cx), super::Titlebar::Shown);
+    }
 
     fn shell(cx: &mut TestAppContext) -> (Entity<AppState>, &mut VisualTestContext) {
         let (_mock, state) = loaded(cx);

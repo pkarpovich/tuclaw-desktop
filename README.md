@@ -72,7 +72,7 @@ A `v*` tag matching the workspace version runs `.github/workflows/release.yml`: 
 
 Four things about this project's toolchain are non-obvious, and each one has cost a build.
 
-**Rust 1.98.1, pinned in `mise.toml`.** The floor is 1.97: GPUI uses `std::hint::cold_path`, and anything earlier fails to compile `gpui` with `E0658`. 1.98.1 (zed's own `rust-toolchain.toml`) compiles the whole dependency tree clean.
+**Rust 1.100.1, pinned in `mise.toml`.** gpui-pre 0.3.16 needs it: `gpui-pre-macros` calls `str::trim_prefix`, and 1.98 fails to compile it with `E0658`. Zed's own `rust-toolchain.toml` at that snapshot is 1.100.0, and 1.100.1 compiles the whole dependency tree clean.
 
 **Never run a bare `cargo`.** The pin does not reach it. On the author's machine `which cargo`
 resolves to an older install placed ahead of mise's shims by the global mise config, and a
@@ -93,12 +93,12 @@ mise exec -- rustc --version
 GPUI comes from crates.io as the weekly snapshots GPUI Kit publishes and builds on, renamed back to the crate names the code uses:
 
 ```toml
-gpui = { package = "gpui-pre", version = "=0.3.7" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.7", features = ["font-kit"] }
-gpui-kit = { version = "=0.7.0" }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
+gpui-kit = { version = "=0.13.0" }
 ```
 
-`gpui-pre` is zed's own GPUI, published every week (0.3.7 is from 2026-09-28) together with the matching [GPUI Kit](https://gpui-kit.com) (`gpui-kit`, `gpui-base`, `gpui-component`): Markdown, inputs, lists and other components the app would otherwise write by hand. Both are pinned exactly and move together; a GPUI Kit release is a real task, not a version bump, because 0.x releases break APIs. The app moved off a git pin of zed's `main` on 2026-10-04: two `gpui` crates cannot share an app, and GPUI Kit only builds on its own snapshot.
+`gpui-pre` is zed's own GPUI, published every week (0.3.16 is from 2026-12-07) together with the matching [GPUI Kit](https://gpui-kit.com) (`gpui-kit`, `gpui-base`, `gpui-component`): Markdown, inputs, lists and other components the app would otherwise write by hand. Both are pinned exactly and move together; a GPUI Kit release is a real task, not a version bump, because 0.x releases break APIs. The app moved off a git pin of zed's `main` on 2026-10-04: two `gpui` crates cannot share an app, and GPUI Kit only builds on its own snapshot.
 
 Voice messages play through [rodio](https://crates.io/crates/rodio) (`playback` and `mp4` only: the cpal output and symphonia's AAC/ISO-MP4 decoders for the Watch's m4a recordings) and [opus-pure](https://crates.io/crates/opus-pure), a pure-Rust Ogg Opus decoder for Telegram's recordings, since symphonia has no Opus. Both decode in memory; nothing touches disk.
 

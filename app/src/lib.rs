@@ -28,6 +28,7 @@ pub mod picture;
 pub mod pictures;
 pub mod plain;
 pub mod profile_panel;
+pub mod rail;
 pub mod recorder;
 pub mod rich;
 pub mod runlog;
@@ -40,7 +41,10 @@ mod testing;
 pub mod theme;
 pub mod viewer;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, Task, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px,
+    size,
+};
 use gpui_kit::base::Root;
 
 use failure::Startup;
@@ -55,6 +59,8 @@ pub fn run() {
             gpui_kit::init(cx);
             menu::install(cx);
             composer::bind_keys(cx);
+            feed::bind_keys(cx);
+            viewer::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -65,22 +71,29 @@ pub fn run() {
                 }),
                 ..Default::default()
             };
-            let opened = match startup {
+            match startup {
                 Startup::Ready(state) => {
                     let state = cx.new(|_| *state);
                     state.update(cx, |state, cx| state.start(cx));
                     notify::attach(&state, notify::system(), cx);
-                    cx.open_window(options, |window, cx| {
+                    let opening = cx.open_window(options, |window, cx| {
                         let shell = cx.new(|cx| Shell::new(state, window, cx));
                         cx.new(|cx| Root::new(shell, window, cx))
-                    })
-                    .map(|_| ())
+                    });
+                    show(opening, cx);
                 }
-                Startup::Failed(view) => cx
-                    .open_window(options, |_, cx| cx.new(|_| view))
-                    .map(|_| ()),
-            };
-            opened.expect("failed to open window");
+                Startup::Failed(view) => {
+                    let opening = cx.open_window(options, |_, cx| cx.new(|_| view));
+                    show(opening, cx);
+                }
+            }
             cx.activate(true);
         });
+}
+
+fn show<V: 'static>(opening: Task<anyhow::Result<WindowHandle<V>>>, cx: &mut App) {
+    cx.spawn(async move |_| {
+        opening.await.expect("failed to open window");
+    })
+    .detach();
 }

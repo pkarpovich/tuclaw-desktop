@@ -22,7 +22,7 @@ use crate::icon::{Glyph, icon, spinner};
 use crate::link;
 use crate::local::clock;
 use crate::people::People;
-use crate::pictures::{MAX_WIDTH, Remote, Shelf, Viewed, fit};
+use crate::pictures::{MAX_WIDTH, Remote, Shelf, Source, Viewed, fit};
 use crate::rich::{self, Ink, Known, Parts, Picture, Segment};
 use crate::runlog::{self, OnDisclose, Pane};
 use crate::state::Player;
@@ -438,7 +438,7 @@ fn picture_block(key: &str, picture: &Picture, shelf: &Shelf, on_picture: OnPict
         Some(Remote::Ready(shown)) => {
             let (width, height) = fit(shown.width, shown.height);
             let viewed = Viewed {
-                url: public.clone(),
+                source: Source::Link(public.clone()),
                 caption: alt.clone(),
             };
             let mut block = div().flex().flex_col().gap(px(4.)).py(px(4.)).child(
@@ -901,19 +901,20 @@ pub fn writer(author: Author, people: &People) -> Writer {
 }
 
 pub fn avatar(writer: &Writer) -> Avatar {
+    control::avatar(face(writer), AvatarSize::Message)
+}
+
+pub fn face(writer: &Writer) -> Face {
     let color = match writer.tone {
         Tone::User => theme::accent(),
         Tone::Agent(index) => theme::agent_chip(index),
         Tone::System => theme::status_idle(),
     };
-    control::avatar(
-        Face {
-            initials: writer.initials.clone(),
-            color,
-            picture: writer.picture.clone(),
-        },
-        AvatarSize::Message,
-    )
+    Face {
+        initials: writer.initials.clone(),
+        color,
+        picture: writer.picture.clone(),
+    }
 }
 
 fn byline(writer: &Writer, sent_at: OffsetDateTime, quick: Option<String>) -> Div {

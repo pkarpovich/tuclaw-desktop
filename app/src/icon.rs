@@ -18,6 +18,7 @@ icon_assets!(
         ChevronRight,
         Copy,
         Ellipsis,
+        ExternalLink,
         File,
         GripVertical,
         Hash,
@@ -35,6 +36,7 @@ icon_assets!(
         Play,
         Plus,
         RotateCcw,
+        RotateCw,
         Search,
         Settings,
         SlidersHorizontal,
@@ -44,6 +46,8 @@ icon_assets!(
         Upload,
         X,
         Zap,
+        ZoomIn,
+        ZoomOut,
     ]
 );
 
@@ -87,10 +91,14 @@ pub enum Glyph {
     Channels,
     Copy,
     File,
+    ZoomIn,
+    ZoomOut,
+    Rotate,
+    External,
 }
 
 impl Glyph {
-    pub const ALL: [Glyph; 38] = [
+    pub const ALL: [Glyph; 42] = [
         Glyph::Send,
         Glyph::Mention,
         Glyph::Agents,
@@ -129,6 +137,10 @@ impl Glyph {
         Glyph::Channels,
         Glyph::Copy,
         Glyph::File,
+        Glyph::ZoomIn,
+        Glyph::ZoomOut,
+        Glyph::Rotate,
+        Glyph::External,
     ];
 
     fn name(self) -> IconName {
@@ -171,6 +183,10 @@ impl Glyph {
             Glyph::Channels => IconName::List,
             Glyph::Copy => IconName::Copy,
             Glyph::File => IconName::File,
+            Glyph::ZoomIn => IconName::ZoomIn,
+            Glyph::ZoomOut => IconName::ZoomOut,
+            Glyph::Rotate => IconName::RotateCw,
+            Glyph::External => IconName::ExternalLink,
         }
     }
 }

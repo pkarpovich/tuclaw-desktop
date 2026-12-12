@@ -131,8 +131,16 @@ pub fn speaking_with(
 }
 
 pub fn seeded(cx: &mut TestAppContext, seed: Seed) -> (MockTransport, Entity<AppState>) {
+    seeded_in(cx, seed, Scenario::default())
+}
+
+pub fn seeded_in(
+    cx: &mut TestAppContext,
+    seed: Seed,
+    scenario: Scenario,
+) -> (MockTransport, Entity<AppState>) {
     cx.update(gpui_kit::init);
-    let mock = MockTransport::seeded(seed, Scenario::default(), Pace::Stepped);
+    let mock = MockTransport::seeded(seed, scenario, Pace::Stepped);
     let client = Client::mock(&mock);
     let state =
         cx.new(|_| AppState::new(client, Source::Snapshot, Box::new(FakeSpeaker::default())));

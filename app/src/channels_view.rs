@@ -8,7 +8,7 @@ use tuclaw_core::model::ChannelId;
 use tuclaw_core::v3::{self, GroupId};
 
 use crate::agent_settings::{Settings, Target};
-use crate::control::{Size, Tone, action, button, row_button};
+use crate::control::{self, Size, Tone, action, button, row_button};
 use crate::feed::agent_count;
 use crate::form::field_frame;
 use crate::icon::{Glyph, icon};
@@ -94,8 +94,10 @@ impl ChannelsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ChannelsView {
-        let new_group =
-            cx.new(|cx| InputState::new(window, cx).placeholder("New group, e.g. 🎬 Movie nights"));
+        let new_group = cx.new(|cx| {
+            control::field(InputState::new(window, cx))
+                .placeholder("New group, e.g. 🎬 Movie nights")
+        });
         let subscriptions = vec![
             cx.observe(&state, |_view, _state, cx| cx.notify()),
             cx.subscribe_in(&new_group, window, Self::on_new_group),
@@ -154,7 +156,7 @@ impl ChannelsView {
     }
 
     fn edit(&mut self, group: GroupId, value: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let input = cx.new(|cx| control::field(InputState::new(window, cx)).default_value(value));
         let subscription = cx.subscribe_in(&input, window, Self::on_edit);
         input.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
         self.editing = Some(Editing {
