@@ -7957,7 +7957,7 @@ dependencies = [
 
 [[package]]
 name = "tuclaw-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "futures",
  "reqwest",
@@ -7971,7 +7971,7 @@ dependencies = [
 
 [[package]]
 name = "tuclaw-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
