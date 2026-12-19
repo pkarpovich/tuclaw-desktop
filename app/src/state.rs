@@ -28,7 +28,7 @@ use crate::people::{self, Gallery, Me, People};
 use crate::picture::{self, Upload};
 use crate::pictures::{self, Remote, Shelf, Step, Turn, Viewed, Viewer, ZoomStep};
 use crate::plain;
-use crate::recorder::{self, NoRecorder, Recorder, Take};
+use crate::recorder::{NoRecorder, Recorder, Take};
 use crate::runlog::{self, Disclosure, RunLog};
 
 const PAGE: u32 = 50;
@@ -1205,10 +1205,6 @@ impl AppState {
             return false;
         };
         if since != started {
-            return false;
-        }
-        if cx.background_executor().now() - since >= recorder::LIMIT {
-            self.finish_recording(cx);
             return false;
         }
         cx.notify();

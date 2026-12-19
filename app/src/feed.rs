@@ -2247,6 +2247,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_recording_keeps_going_past_ten_minutes(cx: &mut TestAppContext) {
+        let (_mock, state, _feed, cx) = feed(cx);
+        let recorder = FakeRecorder::default();
+        let tape = recorder.0.clone();
+        state.update(cx, |state, _cx| state.set_recorder(Box::new(recorder)));
+        click(cx, "composer-talk".to_string());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(30 * 60));
+        cx.run_until_parked();
+        assert!(tape.borrow().recording);
+        state.read_with(cx, |state, _cx| {
+            let Recording::Live {
+                since: _,
+                channel: _,
+            } = state.recording()
+            else {
+                panic!("the recording is still live after 30 minutes");
+            };
+        });
+    }
+
+    #[gpui::test]
     fn a_cancelled_recording_posts_nothing(cx: &mut TestAppContext) {
         let (_mock, state, _feed, cx) = feed(cx);
         let recorder = FakeRecorder::default();

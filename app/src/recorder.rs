@@ -1,8 +1,4 @@
-use std::time::Duration;
-
 use tuclaw_core::v3::AudioKind;
-
-pub const LIMIT: Duration = Duration::from_secs(10 * 60);
 
 pub struct Take {
     pub kind: AudioKind,
@@ -47,7 +43,7 @@ mod mac {
     use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
     use tuclaw_core::v3::AudioKind;
 
-    use super::{LIMIT, Recorder, Take};
+    use super::{Recorder, Take};
 
     const MPEG4_AAC: u32 = u32::from_be_bytes(*b"aac ");
     const SAMPLE_RATE: f64 = 44_100.;
@@ -96,7 +92,7 @@ mod mac {
                 )
             }
             .map_err(|error| error.localizedDescription().to_string())?;
-            let started = unsafe { recorder.recordForDuration(LIMIT.as_secs_f64()) };
+            let started = unsafe { recorder.record() };
             if !started {
                 return Err("the microphone is not available".to_string());
             }
