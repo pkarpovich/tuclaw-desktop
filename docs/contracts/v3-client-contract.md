@@ -279,7 +279,7 @@ Agreed 2026-10-04 with the desktop (its Talk button records a voice message).
   The message arrives like a Telegram voice: the text is the transcript with the `[Voice message]` header, plus the attachment (`duration_ms` is `null`; the daemon does not parse the recording).
 - The call blocks until the transcript exists and the message is posted, then answers `202 {message_id, input_id, agent_id}` like a text post (`input_id` has the same meaning, including a start failure arriving later as a notice). The same holds for `POST /api/v3/messages/{id}/reply`.
 - A failed or empty transcription = `502` with the code `transcription_failed` and no message stored. A retry with the same id transcribes again, while a retry after a `202` answers with the first ids.
-- An empty body = `400`. A body over 20 MiB = `413` with the code `too_large`. The duration cap (10 minutes) belongs to the client.
+- An empty body = `400`. A body over 20 MiB (100 MiB for `audio/wav`, since v3.25) = `413` with the code `too_large`. Recording length has no cap: the body cap is the only limit.
 - An unknown surface = `404`.
 
 ## v3.6 additions: read state
@@ -633,3 +633,27 @@ Agreed 2026-12-06 with Pavel and the iPhone app. The iPhone app stores the chann
 - A device without such an extension (the watch, an older iPhone build) shows the alert as before.
 
 No new route, field or frame.
+
+## v3.24 additions: warm agents
+
+Agreed 2026-12-17. An agent container stops after ten quiet minutes and the next message waits for a cold start. A warm agent is kept running instead.
+
+- `GET /agents` carries `warm` (boolean, `false` unless set).
+- `PATCH /agents/{id}` takes `warm` (boolean; `null` or an absent field changes nothing, anything else is 400 `warm must be a boolean`). It is written in the same commit as `description`, `model` and `archived`.
+- The setting is never refused for a working agent; an unknown agent is 404.
+- A warm agent is not stopped for idleness. The daemon starts it again whenever it is not connected (after a dream, a deploy, a crash or a daemon start) and its client connects right after the welcome, so the first message after a quiet period pays neither the boot nor the client connect.
+- An archived or pending agent is never kept running, whatever its flag says.
+- The flag reaches a running agent at its next welcome.
+
+No new route, frame or event.
+
+## v3.25 additions: long and streamed WAV voice messages
+
+Added 2026-12-22 for the microphone device, which streams its recording while it records instead of buffering it.
+
+- `POST /surfaces/{id}/voice` with `Content-Type: audio/wav` takes up to 100 MiB, about 54 minutes at 16 kHz, 16-bit, mono. `audio/mp4` and `audio/ogg` keep the 20 MiB cap.
+- The body may be sent with `Transfer-Encoding: chunked` and no `Content-Length`, as the recording is made. The header's RIFF and data sizes may then be placeholders (`0xFFFFFFFF`): the daemon rewrites both from the bytes that arrived, and stores and serves the repaired file.
+- A body that ends before its terminating chunk (the client cancelled, lost power or the connection, or the daemon restarted) stores nothing and claims nothing: a later post with the same `X-Client-Message-Id` is a new post. A client that wants a broken recording kept must keep its own copy and post it again.
+- The speech-to-text service takes at most 25 MB per request, so the daemon transcribes a WAV over 20 MiB in pieces of at most 20 MiB, cut at the quietest moment of the half minute before each limit, and joins the texts with a space. The call still answers once the whole transcript exists: about one minute for 25 minutes of audio, about three minutes at the cap.
+- The daemon tries every speech-to-text request three times, three seconds apart, before it answers `502 transcription_failed`; a failed piece fails the whole post. A client that cannot send a long recording again waits up to 10 minutes for the answer.
+- Additive: a client that sends a WAV with true sizes and a `Content-Length` sees no change. No new fixture.
