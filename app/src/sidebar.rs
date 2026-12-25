@@ -32,6 +32,7 @@ struct Row {
     unread: usize,
     replies: usize,
     marked: bool,
+    muted: bool,
     working: Vec<String>,
     highlight: Highlight,
 }
@@ -128,9 +129,16 @@ impl Sidebar {
             unread,
             replies,
             marked,
+            muted,
             working,
             highlight,
         } = row;
+        let offer = if marked || unread > 0 {
+            Offer::Read
+        } else {
+            Offer::Unread
+        };
+        let unread = if muted { replies } else { unread };
         let attention = unread > 0 || marked;
         let selector = format!("sidebar-row-{name}");
         let selector_name = name.clone();
@@ -154,6 +162,8 @@ impl Sidebar {
                     })
                     .text_color(if attention {
                         theme::text_primary()
+                    } else if muted {
+                        theme::text_label()
                     } else {
                         theme::text_secondary()
                     })
@@ -178,11 +188,6 @@ impl Sidebar {
         let element = match highlight {
             Highlight::On => element.bg(theme::selection()),
             Highlight::Off => element,
-        };
-        let offer = if marked || unread > 0 {
-            Offer::Read
-        } else {
-            Offer::Unread
         };
         let state = self.state.clone();
         let ChannelId(raw) = channel;
@@ -305,6 +310,7 @@ fn sections(state: &AppState) -> Vec<Section> {
         unread,
         replies,
         marked,
+        muted,
         sort_index: _,
     } in state.channels()
     {
@@ -344,6 +350,7 @@ fn sections(state: &AppState) -> Vec<Section> {
             unread: *unread,
             replies: *replies,
             marked: *marked,
+            muted: *muted,
             working: state.working(*id),
             highlight,
         });
@@ -602,6 +609,36 @@ mod tests {
         assert!(
             marker.right() <= row.right(),
             "the marker stays inside the row"
+        );
+    }
+
+    #[gpui::test]
+    fn a_muted_channel_shows_only_its_replies(cx: &mut TestAppContext) {
+        let (mock, state) = loaded(cx);
+        let built = state.clone();
+        let (_sidebar, cx) = cx.add_window_view(move |_window, cx| Sidebar::new(built, cx));
+        let home = state.read_with(cx, |state, _cx| {
+            let mut found = None;
+            for channel in state.channels() {
+                if channel.name == "Smart Home" {
+                    found = Some(channel.id);
+                }
+            }
+            found.expect("the channel exists")
+        });
+        state.update(cx, |state, cx| state.mute_channel(home, true, cx));
+        play(&mock, cx);
+        mock.automation_posts(SurfaceId(3), v3::AgentId(2), "Nightly check done.");
+        play(&mock, cx);
+        assert!(
+            cx.debug_bounds("sidebar-activity-Smart Home").is_none(),
+            "muted activity draws no number"
+        );
+        state.update(cx, |state, cx| state.mute_channel(home, false, cx));
+        play(&mock, cx);
+        assert!(
+            cx.debug_bounds("sidebar-activity-Smart Home").is_some(),
+            "unmuted, the activity counts again"
         );
     }
 

@@ -278,7 +278,7 @@ Agreed 2026-10-04 with the desktop (its Talk button records a voice message).
 
   The message arrives like a Telegram voice: the text is the transcript with the `[Voice message]` header, plus the attachment (`duration_ms` is `null`; the daemon does not parse the recording).
 - The call blocks until the transcript exists and the message is posted, then answers `202 {message_id, input_id, agent_id}` like a text post (`input_id` has the same meaning, including a start failure arriving later as a notice). The same holds for `POST /api/v3/messages/{id}/reply`.
-- A failed or empty transcription = `502` with the code `transcription_failed` and no message stored. A retry with the same id transcribes again, while a retry after a `202` answers with the first ids.
+- A failed transcription = `502` with the code `transcription_failed` and no message stored. A recording without speech = `422` with the code `no_speech` (since v3.26; `502` before). A retry with the same id transcribes again, while a retry after a `202` answers with the first ids.
 - An empty body = `400`. A body over 20 MiB (100 MiB for `audio/wav`, since v3.25) = `413` with the code `too_large`. Recording length has no cap: the body cap is the only limit.
 - An unknown surface = `404`.
 
@@ -657,3 +657,52 @@ Added 2026-12-22 for the microphone device, which streams its recording while it
 - The speech-to-text service takes at most 25 MB per request, so the daemon transcribes a WAV over 20 MiB in pieces of at most 20 MiB, cut at the quietest moment of the half minute before each limit, and joins the texts with a space. The call still answers once the whole transcript exists: about one minute for 25 minutes of audio, about three minutes at the cap.
 - The daemon tries every speech-to-text request three times, three seconds apart, before it answers `502 transcription_failed`; a failed piece fails the whole post. A client that cannot send a long recording again waits up to 10 minutes for the answer.
 - Additive: a client that sends a WAV with true sizes and a `Content-Length` sees no change. No new fixture.
+
+## v3.26 additions: a voice message without speech
+
+Added 2026-12-25 for the microphone device, which sent a recording without speech again until its time budget ended.
+
+- `POST /surfaces/{id}/voice` answers `422` with the code `no_speech` when the speech-to-text service answered every attempt with an empty transcript. Nothing is posted. The same recording gives the same answer, so a client does not send it again.
+- `502 transcription_failed` now means only that the service failed or could not be reached. One failed attempt among empty ones is still a `502`.
+- In a WAV transcribed in pieces (v3.25), a piece without speech is a pause and adds no text. The answer is `422` only when no piece has speech.
+
+No new route, field or frame.
+
+## v3.27 additions: one reading rule, muted channels, and pushes for the microphone device
+
+Decided by Pavel 2026-12-23 to 2026-12-25. The reading rules are the same on the desktop, the iPhone and the watch.
+
+**Two classes of messages.** A *reply* is what `unread_replies` counts (v3.9): an agent's `answer` or `post` in a run the user's own message started. Every other message that `unread` counts is *activity*: a scheduled answer, an a2a message, the final answer of a chain through another agent (`origin = a2a`), a notice.
+
+**What a client reads.** These rules replace each client's own.
+
+- A channel opens at its first unread message, or at the end when there is none. New messages do not move the feed away from that message until the user scrolls, jumps or posts from this client.
+- A message is read when its bottom edge was on the screen while the user was looking. There is no minimum time, so a fast scroll reads too.
+  - On the desktop the user is looking when the window is active and had mouse or keyboard input in the last minute.
+  - On the iPhone and the watch the user is looking when the screen is on and the channel is open.
+- The client sends `POST /surfaces/{id}/read` with the newest message read this way. The cursor covers every message before it. The counts in the answer and in the `surface.read` frame are the messages past the cursor.
+- The "down" button, or any jump to the end of the feed, reads the whole channel: the client sends the newest message id it knows. `/read` without a `message_id` still only clears the mark (v3.8).
+- Opening a channel reads nothing by itself.
+- "Mark as unread" (v3.8) works the same on every client.
+
+**A voice post moves the cursor.** `POST /surfaces/{id}/voice` moves the read cursor to the new message, as the other posts do since v3.20, from every client, the microphone device included. This replaces the `/voice` exception of v3.20. So every post (`/messages` in JSON and multipart, `/messages/{id}/reply`, `/voice`) moves the cursor, clears the marked-unread flag and sends one `surface.read` event. The cursor moves when the message is stored, after the transcription, so it also covers a message that arrived meanwhile. A message from Telegram still moves nothing.
+
+**Muted channels.** A muted channel's activity is silent. A reply in it counts and alerts as in any other channel.
+
+- `GET /surfaces` and the `surface.updated` payload gain `muted` (boolean, `false` unless set).
+- `PATCH /surfaces/{id}` takes `muted` (boolean; an absent field changes nothing, anything else is `400`). It answers and sends `surface.updated` as for the other fields.
+- The server pushes no activity of a muted channel. It reads the flag when the push is due, not when the message is stored.
+- A client shows a muted channel grey and never bold for activity, and gives its activity no sound and no banner. The number on it is `unread_replies`, and the marked-unread mark shows as on any channel.
+- `muted` changes nothing about reading, `unread`, `unread_replies` or `marked_unread`.
+
+**The app badge** (the Dock, the iPhone icon) is the sum over the channels that are not archived: `unread` for a channel that is not muted, `unread_replies` for a muted one. A channel whose number is 0 adds 1 when it is marked unread. Every client, the iPhone's notification extension included, uses this formula.
+
+**When a push leaves.** A reply to a voice message from the microphone device is pushed at once. Every other push waits 45 s and is dropped when the message is read by then, as in v3.20.
+
+- The server knows the device by the format: a voice post with `Content-Type: audio/wav`. A client with a screen sends `audio/mp4` or `audio/ogg`, never `audio/wav`.
+- It applies to every reply in a run that took such a voice message.
+- The server logs each push decision with its reason: sent at once, sent after the wait, or skipped as read, muted or archived.
+
+Fixtures: `surfaces.json`, `surface_created.json` and `frames/surface_updated.json` gain `"muted"`, `true` on the Torrents surface.
+
+Additive for a client that ignores the field.

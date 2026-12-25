@@ -620,6 +620,41 @@ impl ChannelPanel {
             )
     }
 
+    fn mute_block(&self, muted: bool) -> Div {
+        let channel = self.channel;
+        let state = self.state.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pt(px(14.))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .child(cell_label("Notifications"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(13.))
+                    .text_color(theme::text_primary())
+                    .child("Mute channel")
+                    .child(
+                        control::switch("channel-settings-mute", muted)
+                            .accessibility_label("Mute channel")
+                            .on_change(move |_checked, _event, _window, cx| {
+                                state.update(cx, |state, cx| {
+                                    state.mute_channel(channel, !muted, cx)
+                                });
+                            }),
+                    ),
+            )
+            .child(note(
+                "Only replies to you count and alert. Other messages stay unread without a sound, a banner or the Dock."
+                    .to_string(),
+            ))
+    }
+
     fn archive_block(
         &self,
         name: &str,
@@ -738,6 +773,7 @@ impl Render for ChannelPanel {
         let group = self.group_field(surface.group_id, &groups);
         let agents = self.agents(members, offer, &people, &surface.name, entity);
         let header = self.header(&surface.name, &saving, cx);
+        let mute = self.mute_block(surface.muted);
         let archive = self.archive_block(&surface.name, surface.archived_at.is_some(), error, cx);
         let mut panel = div()
             .id("channel-settings")
@@ -761,6 +797,7 @@ impl Render for ChannelPanel {
                     .child(name)
                     .child(group)
                     .child(agents)
+                    .child(mute)
                     .child(archive),
             );
         if let Some(toast) = toast {
@@ -1035,6 +1072,16 @@ mod tests {
             }
             found.expect("General is a surface")
         })
+    }
+
+    #[gpui::test]
+    fn the_mute_switch_mutes_and_unmutes_the_channel(cx: &mut TestAppContext) {
+        let (state, cx) = opened(cx);
+        assert!(!general(&state, cx).muted);
+        click(cx, "channel-settings-mute");
+        assert!(general(&state, cx).muted);
+        click(cx, "channel-settings-mute");
+        assert!(!general(&state, cx).muted);
     }
 
     fn wiring(surface: &v3::Surface, agent: i64) -> Option<v3::Wiring> {

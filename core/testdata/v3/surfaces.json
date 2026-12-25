@@ -15,7 +15,8 @@
   "topic_name": "General",
   "display_name": null,
   "group_id": null,
-  "archived_at": null
+  "archived_at": null,
+  "muted": false
 }, {
   "id": 4,
   "kind": "channel",
@@ -32,5 +33,6 @@
   "topic_name": "Magnet Feed",
   "display_name": "Torrents",
   "group_id": 2,
-  "archived_at": "2026-10-05T08:00:00Z"
+  "archived_at": "2026-10-05T08:00:00Z",
+  "muted": true
 }]
