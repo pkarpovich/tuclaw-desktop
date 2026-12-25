@@ -279,6 +279,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_muted_channel_is_silent_about_activity_but_not_about_a_reply(cx: &mut TestAppContext) {
+        let (mock, state, notifier) = listening(cx);
+        let home = channel_named(&state, cx, "Smart Home");
+        state.update(cx, |state, cx| state.mute_channel(home, true, cx));
+        deliver(&mock, cx);
+        let before = state.read_with(cx, |state, _cx| state.badge_count());
+        mock.automation_posts(SurfaceId(3), AgentId(2), "Nightly check: all lights off.");
+        deliver(&mock, cx);
+        assert!(notifier.0.borrow().alerts.is_empty(), "activity is silent");
+        assert_eq!(
+            state.read_with(cx, |state, _cx| state.badge_count()),
+            before,
+            "activity leaves the Dock alone"
+        );
+        mock.agent_posts(SurfaceId(3), AgentId(2), "Done, the heating is on.");
+        deliver(&mock, cx);
+        let heard = notifier.0.borrow();
+        assert_eq!(heard.alerts.len(), 1, "a reply still alerts");
+        assert_eq!(heard.badges.last(), Some(&(before + 1)));
+    }
+
+    #[gpui::test]
     fn the_badge_is_set_only_when_the_count_changes(cx: &mut TestAppContext) {
         let (_mock, state, notifier) = listening(cx);
         let home = channel_named(&state, cx, "Smart Home");

@@ -71,6 +71,7 @@ pub fn channel(surface: &v3::Surface, groups: &[v3::Group]) -> Channel {
         unread: surface.unread as usize,
         replies: surface.unread_replies as usize,
         marked: surface.marked_unread,
+        muted: surface.muted,
         sort_index: surface.sort_order,
     }
 }
@@ -556,6 +557,7 @@ mod tests {
             unread: 0,
             replies: 0,
             marked: false,
+            muted: false,
             sort_index: id,
         }
     }
@@ -616,6 +618,7 @@ mod tests {
                 unread: 0,
                 replies: 0,
                 marked: false,
+                muted: false,
                 sort_index: 2,
             }
         );

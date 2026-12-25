@@ -2005,6 +2005,11 @@ impl World {
         let (Method::Patch, Body::Json(json)) = (method, body) else {
             return Err(ApiError::NotFound);
         };
+        let muted = match json.get("muted") {
+            None => None,
+            Some(Value::Bool(muted)) => Some(*muted),
+            Some(_) => return Err(ApiError::Invalid("muted must be a boolean".into())),
+        };
         if let Some(group) = json.get("group_id") {
             let group = match group.as_i64() {
                 Some(raw) => {
@@ -2031,6 +2036,9 @@ impl World {
                 true => Some(self.now),
                 false => None,
             };
+        }
+        if let Some(muted) = muted {
+            self.surfaces[index].muted = muted;
         }
         self.announce_surface(surface);
         self.surface_view(surface)
@@ -3381,6 +3389,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread: 0,
             unread_replies: 0,
             marked_unread: false,
+            muted: false,
         },
         Surface {
             id: SurfaceId(2),
@@ -3408,6 +3417,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread: 0,
             unread_replies: 0,
             marked_unread: false,
+            muted: false,
         },
         Surface {
             id: SurfaceId(3),
@@ -3435,6 +3445,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread: 0,
             unread_replies: 0,
             marked_unread: false,
+            muted: false,
         },
     ]
 }
@@ -3492,7 +3503,7 @@ mod tests {
 
     use super::*;
     use crate::v3::client::{Client, Pause, TaskScope};
-    use crate::v3::dto::{AgentPatch, AudioKind, ModelChange, VoicePost};
+    use crate::v3::dto::{AgentPatch, AudioKind, Change, ModelChange, SurfacePatch, VoicePost};
 
     fn stepped() -> (MockTransport, Client) {
         let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
@@ -4787,6 +4798,36 @@ mod tests {
             body: Body::Json(json!({"role": "mention", "listens": "yes"})),
         }));
         assert!(matches!(not_bool, Err(ApiError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_surface_is_muted_and_unmuted_and_only_by_a_boolean() {
+        let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+        let client = Client::mock(&mock);
+        let patch = |muted| SurfacePatch {
+            display_name: Change::Keep,
+            archived: None,
+            group_id: Change::Keep,
+            muted,
+        };
+        assert!(!block_on(client.surfaces()).expect("surfaces")[0].muted);
+        let muted =
+            block_on(client.update_surface(SurfaceId(1), &patch(Some(true)))).expect("muted");
+        assert!(muted.muted);
+        assert!(block_on(client.surfaces()).expect("surfaces")[0].muted);
+        let kept = block_on(client.update_surface(SurfaceId(1), &patch(None))).expect("kept");
+        assert!(kept.muted, "an absent field changes nothing");
+        let not_bool = block_on(mock.send(Request {
+            method: Method::Patch,
+            path: "/surfaces/1".into(),
+            body: Body::Json(json!({"muted": null})),
+        }));
+        let Err(ApiError::Invalid(_)) = not_bool else {
+            panic!("a null muted is refused, got {not_bool:?}");
+        };
+        let unmuted =
+            block_on(client.update_surface(SurfaceId(1), &patch(Some(false)))).expect("unmuted");
+        assert!(!unmuted.muted);
     }
 
     #[test]

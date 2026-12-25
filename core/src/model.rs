@@ -149,6 +149,8 @@ pub struct Channel {
     pub replies: usize,
     /// Whether the user marked it unread to come back to it.
     pub marked: bool,
+    /// Whether the user muted it: its activity is silent and only replies count.
+    pub muted: bool,
     /// The position of the channel in the rendered order, ascending.
     pub sort_index: i64,
 }

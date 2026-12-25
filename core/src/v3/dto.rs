@@ -350,6 +350,9 @@ pub struct Surface {
     /// Whether the user marked it unread; cleared by the next read.
     #[serde(default)]
     pub marked_unread: bool,
+    /// Whether the user muted it: its activity is silent and only replies count on it.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Identifies a sidebar group.
@@ -423,6 +426,7 @@ impl<T: Serialize> Serialize for Change<T> {
 ///     display_name: Change::Clear,
 ///     archived: None,
 ///     group_id: Change::Set(GroupId(2)),
+///     muted: None,
 /// };
 /// assert_eq!(
 ///     serde_json::to_string(&patch).unwrap(),
@@ -440,6 +444,9 @@ pub struct SurfacePatch {
     /// Files the surface under a group; cleared, it is ungrouped.
     #[serde(skip_serializing_if = "Change::is_keep")]
     pub group_id: Change<GroupId>,
+    /// Mutes or unmutes the surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
 }
 
 /// The body of `POST /groups`.
@@ -1700,9 +1707,12 @@ mod tests {
             unread,
             unread_replies,
             marked_unread,
+            muted,
         } = &surfaces[0];
         assert_eq!(*unread_replies, 1);
         assert!(!*marked_unread);
+        assert!(!*muted);
+        assert!(surfaces[1].muted);
         assert!(surfaces[1].marked_unread);
         assert_eq!(*last_read_message_id, Some(MessageId(9191)));
         assert_eq!(topic_name, "General");

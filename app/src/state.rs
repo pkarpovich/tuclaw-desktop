@@ -496,6 +496,7 @@ impl AppState {
                 display_name,
                 archived: None,
                 group_id: v3::Change::Keep,
+                muted: None,
             },
             cx,
         );
@@ -508,6 +509,7 @@ impl AppState {
                 display_name: v3::Change::Keep,
                 archived: Some(archived),
                 group_id: v3::Change::Keep,
+                muted: None,
             },
             cx,
         );
@@ -528,6 +530,20 @@ impl AppState {
                     Some(group) => v3::Change::Set(group),
                     None => v3::Change::Clear,
                 },
+                muted: None,
+            },
+            cx,
+        );
+    }
+
+    pub fn mute_channel(&mut self, channel: ChannelId, muted: bool, cx: &mut Context<Self>) {
+        self.patch_channel(
+            channel,
+            v3::SurfacePatch {
+                display_name: v3::Change::Keep,
+                archived: None,
+                group_id: v3::Change::Keep,
+                muted: Some(muted),
             },
             cx,
         );
@@ -693,6 +709,18 @@ impl AppState {
         }
     }
 
+    pub fn read_to_end(&mut self, cx: &mut Context<Self>) {
+        for message in &self.messages {
+            let MessageId(raw) = message.id;
+            if raw > 0 {
+                self.seen.insert(message.id);
+            }
+        }
+        self.following = true;
+        self.read_to_newest(cx);
+        cx.notify();
+    }
+
     pub fn is_window_active(&self) -> bool {
         self.window_active
     }
@@ -833,9 +861,10 @@ impl AppState {
         for message in ordered {
             if self.is_fresh(message) {
                 everything = false;
-                break;
+            } else {
+                newest = Some(message.id);
+                everything = true;
             }
-            newest = Some(message.id);
         }
         let behind = newest.filter(|newest| {
             self.cursors
@@ -847,6 +876,12 @@ impl AppState {
         }
         if let Some(newest) = behind {
             self.cursors.insert(channel, newest);
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 && message.id <= newest {
+                    self.seen.insert(message.id);
+                }
+            }
             if everything {
                 for candidate in &mut self.channels {
                     if candidate.id == channel {
@@ -3650,9 +3685,14 @@ impl AppState {
     pub fn badge_count(&self) -> usize {
         let mut count = 0;
         for channel in &self.channels {
-            count += match (channel.unread, channel.marked) {
+            let number = if channel.muted {
+                channel.replies
+            } else {
+                channel.unread
+            };
+            count += match (number, channel.marked) {
                 (0, true) => 1,
-                (unread, _) => unread,
+                (number, _) => number,
             };
         }
         count
@@ -3663,15 +3703,18 @@ impl AppState {
             return;
         };
         let channel = link::channel_id(message.surface_id);
-        let mut name = None;
+        let mut found = None;
         for candidate in &self.channels {
             if candidate.id == channel {
-                name = Some(candidate.name.clone());
+                found = Some((candidate.name.clone(), candidate.muted));
             }
         }
-        let Some(name) = name else {
+        let Some((name, muted)) = found else {
             return;
         };
+        if muted && link::weight(message) != Weight::Reply {
+            return;
+        }
         let shown = self.selected == Some(channel);
         if shown && self.attentive() && self.following {
             return;

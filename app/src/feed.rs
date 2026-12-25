@@ -38,7 +38,6 @@ use crate::state::{AppState, History, StateEvent};
 
 const PREFETCH: usize = 3;
 const QUIET_GAP: time::Duration = time::Duration::hours(1);
-const SEEN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 const QUOTE_LIMIT: usize = 80;
@@ -65,7 +64,7 @@ pub struct Feed {
     _events: Subscription,
     _activation: Subscription,
     _watch: Task<()>,
-    watched: HashMap<MessageId, std::time::Instant>,
+    ended: Ended,
     _tick: Task<()>,
     dropping: Option<Vec<String>>,
     painted: Painted,
@@ -96,6 +95,7 @@ struct Track {
 }
 
 type Painted = Rc<RefCell<HashMap<MessageId, Bounds<Pixels>>>>;
+type Ended = Rc<RefCell<HashSet<MessageId>>>;
 
 enum Focus {
     Requested,
@@ -222,7 +222,7 @@ impl Feed {
         let activation = cx.observe_window_activation(window, move |feed, window, cx| {
             let active = window.is_window_active();
             watcher.update(cx, |state, cx| state.set_window_active(active, cx));
-            feed.watched.clear();
+            feed.ended.borrow_mut().clear();
         });
         let items = items(state.read(cx), local::now());
         let list = ListState::new(items.len(), ListAlignment::Bottom, px(320.));
@@ -291,7 +291,7 @@ impl Feed {
             _events: events,
             _activation: activation,
             _watch: watch,
-            watched: HashMap::new(),
+            ended: Rc::new(RefCell::new(HashSet::new())),
             _tick: tick,
             dropping: None,
             painted: Rc::new(RefCell::new(HashMap::new())),
@@ -713,13 +713,11 @@ impl Feed {
             self.list.set_follow_mode(FollowMode::Tail);
             self.scrolled(true, cx);
         }
+        let ended = std::mem::take(&mut *self.ended.borrow_mut());
         if !self.state.read(cx).attentive() {
-            self.watched.clear();
             return;
         }
-        let now = cx.background_executor().now();
         let viewport = self.list.viewport_bounds();
-        let mut watched = HashMap::new();
         let mut seen = Vec::new();
         {
             let state = self.state.read(cx);
@@ -730,21 +728,16 @@ impl Feed {
                 if !state.is_fresh(message) {
                     continue;
                 }
-                let Some(bounds) = self.painted.borrow().get(&message.id).copied() else {
-                    continue;
-                };
-                if !end_on_screen(bounds, viewport) {
-                    continue;
-                }
-                let since = self.watched.get(&message.id).copied().unwrap_or(now);
-                if now.saturating_duration_since(since) >= SEEN_AFTER {
+                let on_screen = self
+                    .painted
+                    .borrow()
+                    .get(&message.id)
+                    .is_some_and(|bounds| end_on_screen(*bounds, viewport));
+                if on_screen || ended.contains(&message.id) {
                     seen.push(message.id);
-                } else {
-                    watched.insert(message.id, since);
                 }
             }
         }
-        self.watched = watched;
         self.state.update(cx, |state, cx| state.mark_seen(seen, cx));
     }
 
@@ -810,10 +803,7 @@ impl Feed {
                         .text_color(theme::window())
                         .on_click(move |_event, _window, cx| {
                             list.scroll_to_end();
-                            reader.update(cx, |state, cx| {
-                                state.set_following(true);
-                                state.read_to_newest(cx);
-                            });
+                            reader.update(cx, |state, cx| state.read_to_end(cx));
                         })
                         .child(SharedString::from(text))
                         .child(icon(Glyph::Down, px(12.), theme::window())),
@@ -869,6 +859,8 @@ impl Feed {
         let state = self.state.clone();
         self.painted.borrow_mut().clear();
         let painted = self.painted.clone();
+        let ended = self.ended.clone();
+        let viewport = self.list.clone();
         let folder = self.state.clone();
         let on_toggle: OnToggle = Rc::new(move |message, _window, cx| {
             folder.update(cx, |state, cx| state.toggle_thinking(message, cx));
@@ -1000,6 +992,8 @@ impl Feed {
                     };
                     let id = message.id;
                     let painted = painted.clone();
+                    let ended = ended.clone();
+                    let viewport = viewport.clone();
                     div()
                         .relative()
                         .child(message_row(
@@ -1014,6 +1008,9 @@ impl Feed {
                                 |_bounds, _window, _cx| {},
                                 move |bounds, _state, _window, _cx| {
                                     painted.borrow_mut().insert(id, bounds);
+                                    if end_on_screen(bounds, viewport.viewport_bounds()) {
+                                        ended.borrow_mut().insert(id);
+                                    }
                                 },
                             )
                             .absolute()
@@ -1543,6 +1540,7 @@ fn header(state: &AppState) -> Header {
         unread: _,
         replies: _,
         marked: _,
+        muted: _,
         sort_index: _,
     }) = found
     else {
@@ -2677,7 +2675,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_reply_arriving_while_you_look_is_read_only_after_a_moment_on_screen(
+    fn a_reply_arriving_while_you_look_is_read_as_soon_as_its_end_is_on_screen(
         cx: &mut TestAppContext,
     ) {
         let (mock, state, _feed, cx) = feed(cx);
@@ -2687,14 +2685,48 @@ mod tests {
         posted_by_jarvis(&mock, &state, cx, "Here is the forecast.");
         assert_eq!(served_unread(&mock), 1, "not read on arrival");
         assert_eq!(*alerts.borrow(), 0, "you are looking at it");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(600));
+        cx.executor().advance_clock(super::WATCH_TICK);
         cx.run_until_parked();
-        assert_eq!(served_unread(&mock), 1, "not read after a glance");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(2));
+        assert_eq!(served_unread(&mock), 0, "read at the next glance");
+    }
+
+    #[gpui::test]
+    fn a_reply_whose_end_passed_the_screen_between_two_glances_is_read(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        cx.update(|window, _cx| window.activate_window());
         cx.run_until_parked();
-        assert_eq!(served_unread(&mock), 0, "read once its end was on screen");
+        state.update(cx, |state, _cx| state.set_following(false));
+        let raw = posted_by_jarvis(&mock, &state, cx, "Scrolled past fast.");
+        feed.update(cx, |feed, _cx| {
+            feed.painted.borrow_mut().clear();
+            feed.ended
+                .borrow_mut()
+                .insert(tuclaw_core::model::MessageId(raw));
+        });
+        cx.executor().advance_clock(super::WATCH_TICK);
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 0, "a fast scroll reads too");
+    }
+
+    #[gpui::test]
+    fn the_new_pill_reads_the_whole_channel(cx: &mut TestAppContext) {
+        let (mock, state, _feed, cx) = feed(cx);
+        cx.update(|window, _cx| window.activate_window());
+        cx.run_until_parked();
+        let idle = FakeIdle::default();
+        idle.0.set(std::time::Duration::from_secs(120));
+        state.update(cx, |state, _cx| {
+            state.set_idle(Box::new(idle.clone()));
+            state.set_following(false);
+        });
+        posted_by_jarvis(&mock, &state, cx, "First.");
+        posted_by_jarvis(&mock, &state, cx, "Second.");
+        cx.executor().advance_clock(super::WATCH_TICK);
+        cx.run_until_parked();
+        assert_eq!(served_unread(&mock), 2, "nobody saw them");
+        click(cx, "feed-new-pill".to_string());
+        assert_eq!(served_unread(&mock), 0, "the jump to the end read both");
+        assert_eq!(unread_of(&state, cx, "General"), 0);
     }
 
     #[gpui::test]
@@ -2722,7 +2754,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn seeing_the_newest_reply_leaves_an_unseen_older_one_unread(cx: &mut TestAppContext) {
+    fn seeing_the_newest_reply_reads_an_unseen_older_one_too(cx: &mut TestAppContext) {
         let (mock, state, _feed, cx) = feed(cx);
         state.update(cx, |state, cx| state.set_window_active(false, cx));
         let first = posted_by_jarvis(&mock, &state, cx, "First, above the view.");
@@ -2734,16 +2766,8 @@ mod tests {
         });
         cx.run_until_parked();
         let stripe: &'static str = Box::leak(format!("message-{first}-stripe").into_boxed_str());
-        assert!(
-            cx.debug_bounds(stripe).is_some(),
-            "the older one is still new"
-        );
-        assert_eq!(served_unread(&mock), 2, "the cursor stays before it");
-        state.update(cx, |state, cx| {
-            state.mark_seen(vec![tuclaw_core::model::MessageId(first)], cx)
-        });
-        cx.run_until_parked();
-        assert_eq!(served_unread(&mock), 0);
+        assert!(cx.debug_bounds(stripe).is_none(), "the older one is read");
+        assert_eq!(served_unread(&mock), 0, "the cursor covers it");
         assert_eq!(unread_of(&state, cx, "General"), 0);
     }
 
