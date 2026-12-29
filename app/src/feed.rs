@@ -59,6 +59,7 @@ pub struct Feed {
     list: ListState,
     items: Rc<Vec<Item>>,
     composer: Entity<Composer>,
+    placeholder: SharedString,
     focus: Focus,
     _observation: Subscription,
     _events: Subscription,
@@ -137,7 +138,10 @@ enum Header {
 
 impl Feed {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Feed {
-        let observation = cx.observe(&state, |_feed, _state, cx| cx.notify());
+        let observation = cx.observe_in(&state, window, |feed, _state, window, cx| {
+            feed.refresh_placeholder(window, cx);
+            cx.notify();
+        });
         let events = cx.subscribe_in(
             &state,
             window,
@@ -248,10 +252,11 @@ impl Feed {
         });
         let shown = state.read(cx).selected();
         let placeholder = placeholder(state.read(cx));
+        let named = placeholder.clone();
         let sender = state.clone();
         let composer = cx.new(|cx| {
             Composer::new(
-                placeholder,
+                named,
                 Box::new(move |draft, cx| {
                     sender.update(cx, |state, cx| state.send_draft(draft, cx))
                 }),
@@ -276,6 +281,9 @@ impl Feed {
                     if feed.state.read(cx).has_open_chain() {
                         cx.notify();
                     }
+                    if feed.state.read(cx).has_pin() {
+                        feed.state.update(cx, |state, cx| state.age_pins(cx));
+                    }
                 }) else {
                     return;
                 };
@@ -286,6 +294,7 @@ impl Feed {
             list,
             items: Rc::new(items),
             composer,
+            placeholder,
             focus: Focus::Requested,
             _observation: observation,
             _events: events,
@@ -813,6 +822,10 @@ impl Feed {
 
     fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = placeholder(self.state.read(cx));
+        if self.placeholder == placeholder {
+            return;
+        }
+        self.placeholder = placeholder.clone();
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx)
         });
@@ -1603,6 +1616,11 @@ fn direct_header(people: &People, agent: AgentId, channel: &str) -> Header {
 }
 
 fn placeholder(state: &AppState) -> SharedString {
+    if let Some(holder) = state.holder()
+        && let Some(agent) = state.people().agent(holder.agent)
+    {
+        return SharedString::from(format!("Message {}", agent.name));
+    }
     match header(state) {
         Header::Channel {
             name,
@@ -2468,6 +2486,107 @@ mod tests {
                 Some(tuclaw_core::model::AgentId(1))
             );
         });
+    }
+
+    fn pin(mock: &MockTransport, minutes: i64, cx: &mut VisualTestContext) {
+        mock.pin(
+            tuclaw_core::v3::SurfaceId(1),
+            tuclaw_core::v3::AgentId(3),
+            time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes),
+        );
+        while mock.step() {}
+        cx.run_until_parked();
+    }
+
+    fn pinned_agent(mock: &MockTransport) -> Option<tuclaw_core::v3::AgentId> {
+        let client = tuclaw_core::v3::Client::mock(mock);
+        let surfaces = futures::executor::block_on(client.surfaces()).expect("surfaces");
+        surfaces[0].pin.map(|pin| pin.agent_id)
+    }
+
+    fn placeholder_of(feed: &Entity<Feed>, cx: &mut VisualTestContext) -> String {
+        feed.read_with(cx, |feed, _cx| feed.placeholder.to_string())
+    }
+
+    #[gpui::test]
+    fn a_pinned_agent_is_named_above_the_text_and_back_returns_the_lead(cx: &mut TestAppContext) {
+        let (mock, _state, feed, cx) = feed(cx);
+        assert!(cx.debug_bounds("composer-holder-row").is_none());
+        assert_eq!(placeholder_of(&feed, cx), "Message #General");
+        pin(&mock, 24, cx);
+        assert!(cx.debug_bounds("composer-holder-row").is_some());
+        assert_eq!(placeholder_of(&feed, cx), "Message Magnet Feed");
+        click(cx, "composer-holder-clear".to_string());
+        while mock.step() {}
+        cx.run_until_parked();
+        assert_eq!(pinned_agent(&mock), None);
+        assert!(cx.debug_bounds("composer-holder-row").is_none());
+        assert_eq!(placeholder_of(&feed, cx), "Message #General");
+    }
+
+    #[gpui::test]
+    fn the_holder_menu_hands_the_next_message_to_the_lead(cx: &mut TestAppContext) {
+        let (mock, _state, _feed, cx) = feed(cx);
+        pin(&mock, 24, cx);
+        click(cx, "composer-holder".to_string());
+        let choice = cx
+            .debug_bounds("composer-holder-tuclaw")
+            .expect("the lead is offered");
+        let row = cx
+            .debug_bounds("composer-holder-row")
+            .expect("the row is drawn");
+        assert!(choice.bottom() <= row.top(), "the menu opens upwards");
+        click(cx, "composer-holder-magnet_feed".to_string());
+        assert_eq!(
+            pinned_agent(&mock),
+            Some(tuclaw_core::v3::AgentId(3)),
+            "choosing the agent that already answers keeps it"
+        );
+        click(cx, "composer-holder".to_string());
+        click(cx, "composer-holder-tuclaw".to_string());
+        assert_eq!(pinned_agent(&mock), None);
+        assert!(cx.debug_bounds("composer-holder-tuclaw").is_none());
+    }
+
+    #[gpui::test]
+    fn the_holder_row_hides_when_the_message_goes_elsewhere(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        pin(&mock, 24, cx);
+        let quoted = last_agent_message(&state, cx);
+        state.update(cx, |state, cx| {
+            state.start_reply(tuclaw_core::model::MessageId(quoted), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-holder-row").is_none());
+        assert_eq!(placeholder_of(&feed, cx), "Message #General");
+        state.update(cx, |state, cx| state.cancel_reply(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-holder-row").is_some());
+        state.update(cx, |state, cx| {
+            state.mention(tuclaw_core::model::AgentId(1), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-holder-row").is_none());
+    }
+
+    #[gpui::test]
+    fn an_expired_pin_shows_nothing(cx: &mut TestAppContext) {
+        let (mock, state, feed, cx) = feed(cx);
+        pin(&mock, 24, cx);
+        assert!(cx.debug_bounds("composer-holder-row").is_some());
+        mock.pin(
+            tuclaw_core::v3::SurfaceId(1),
+            tuclaw_core::v3::AgentId(3),
+            time::macros::datetime!(2026-10-03 16:20 UTC),
+        );
+        while mock.step() {}
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| assert!(state.has_pin()));
+        assert!(cx.debug_bounds("composer-holder-row").is_none());
+        assert_eq!(placeholder_of(&feed, cx), "Message #General");
+        cx.executor().advance_clock(super::CHAIN_TICK);
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| assert!(!state.has_pin()));
     }
 
     fn typed(feed: &Entity<Feed>, cx: &mut VisualTestContext) -> String {

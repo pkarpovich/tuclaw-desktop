@@ -706,3 +706,17 @@ Decided by Pavel 2026-12-23 to 2026-12-25. The reading rules are the same on the
 Fixtures: `surfaces.json`, `surface_created.json` and `frames/surface_updated.json` gain `"muted"`, `true` on the Torrents surface.
 
 Additive for a client that ignores the field.
+
+## v3.28 additions: the pinned agent
+
+Agreed 2026-12-29 with the desktop. After a message addresses a mention agent, that agent is pinned on the surface for 30 minutes and unaddressed messages go to it, not to the lead. Clients can now see and change the pin.
+
+- `GET /surfaces`, `surface.updated` and every answer that carries a surface gain `pin`: `{"agent_id": 3, "until": "2026-10-03T15:56:00Z"}` or `null`. It names the agent the next unaddressed message wakes. It is `null` when the pin expired, or when its agent is archived, no longer wired there, or now the lead: the lead answers then.
+- `PATCH /surfaces/{id}` takes `pin_agent_id`. An active agent wired there as a mention is pinned for a fresh 30 minutes. `null` or the lead's id clears the pin. An absent field changes nothing. An agent that is archived or not wired there, or a value that is not a positive integer, is `400`, and then no field of the request is applied.
+- `surface.updated` is sent whenever the pin is set, refreshed, moved or cleared: by a post from any client or from Telegram, `/voice`, a suggested reply, this `PATCH`, or the archiving of the pinned agent. An unaddressed message that reaches the pinned agent refreshes the pin, so it sends one event too.
+- Nothing is sent when a pin expires. The client hides it at `until`.
+- A message is routed before it is stored. Its `surface.updated` comes before its `message.created`, and the pin moves even when the message is then refused.
+
+Fixtures: `surfaces.json`, `surface_created.json` and `frames/surface_updated.json` gain `"pin"`, set on the General surface.
+
+Additive for a client that ignores the field.

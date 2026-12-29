@@ -28,10 +28,10 @@ use super::dto::{
     Agent, AgentId, AgentRun, AgentState, Attachment, AttachmentId, AttachmentKind, Author,
     AuthorKind, AvatarSet, AvatarUrl, Binding, Chain, ChainState, Channel, ClientMessageId,
     ContextUsage, FilePart, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message,
-    MessageId, MessageKind, MessagesPage, Mirror, Outcome, Placement, Post, Posted, ReadAnswer,
-    ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary, Schedule,
-    ScheduleKind, Seq, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun,
-    Task, TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
+    MessageId, MessageKind, MessagesPage, Mirror, Outcome, Pin, Placement, Post, Posted,
+    ReadAnswer, ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary,
+    Schedule, ScheduleKind, Seq, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind,
+    SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
 };
 use super::frames::{
     AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, InputClaimed,
@@ -245,6 +245,7 @@ struct World {
     public: HashMap<String, Vec<u8>>,
     cursors: HashMap<SurfaceId, MessageId>,
     marked: HashSet<SurfaceId>,
+    pins: HashMap<SurfaceId, Pin>,
     groups: Vec<Group>,
     my_name: String,
     my_description: String,
@@ -341,6 +342,19 @@ impl MockTransport {
     /// newest page while it is not closed (v3.18).
     pub fn update_chain(&self, chain: Chain) {
         self.lock().update_chain(chain);
+    }
+
+    /// Pins `agent` to `surface` until `until`, as another client's mention would (v3.28).
+    pub fn pin(&self, surface: SurfaceId, agent: AgentId, until: OffsetDateTime) {
+        let mut world = self.lock();
+        world.pins.insert(
+            surface,
+            Pin {
+                agent_id: agent,
+                until,
+            },
+        );
+        world.announce_surface(surface);
     }
 
     /// Serves `bytes` at a public `url`, as a picture host an agent links to would.
@@ -720,6 +734,17 @@ fn run_script(begin: Begin) -> Vec<Script> {
     script
 }
 
+const PIN_LASTS: TimeDuration = TimeDuration::minutes(30);
+
+fn on_mention(surface: &Surface, agent: AgentId) -> bool {
+    for wiring in &surface.agents {
+        if wiring.agent_id == agent && wiring.role == Role::Mention {
+            return true;
+        }
+    }
+    false
+}
+
 impl World {
     fn new(scenario: Scenario) -> World {
         let base = datetime!(2026-10-03 09:00 UTC);
@@ -740,6 +765,7 @@ impl World {
             public: HashMap::new(),
             cursors: HashMap::new(),
             marked: HashSet::new(),
+            pins: HashMap::new(),
             groups: Vec::new(),
             my_name: DEFAULT_NAME.into(),
             my_description: String::new(),
@@ -866,6 +892,7 @@ impl World {
             public: HashMap::new(),
             cursors: HashMap::new(),
             marked: HashSet::new(),
+            pins: HashMap::new(),
             groups: Vec::new(),
             my_name,
             my_description,
@@ -1237,8 +1264,17 @@ impl World {
             }
         }
         self.agents[index].archived_at = Some(now);
+        let mut changed = HashSet::new();
         for position in sole {
-            let surface = self.surfaces[position].id;
+            changed.insert(self.surfaces[position].id);
+        }
+        for (surface, pin) in &self.pins {
+            if pin.agent_id == agent {
+                changed.insert(*surface);
+            }
+        }
+        for surface in changed {
+            self.pins.remove(&surface);
             self.announce_surface(surface);
         }
         Ok(())
@@ -1656,10 +1692,16 @@ impl World {
                 }
             }
         }
-        let agent = match wired {
-            Some(addressed) => addressed,
+        let held = match addressed {
+            Some(addressed) => on_mention(found, addressed).then_some(addressed),
+            None => self.live_pin(found).map(|pin| pin.agent_id),
+        };
+        let lead = found.lead_agent_id;
+        self.set_pin(surface, held);
+        let agent = match held.or(wired) {
+            Some(agent) => agent,
             None => {
-                let Some(lead) = found.lead_agent_id else {
+                let Some(lead) = lead else {
                     return Err(ApiError::Invalid("the surface has no lead".into()));
                 };
                 lead
@@ -1866,9 +1908,38 @@ impl World {
             surface.unread = self.unread(surface.id, cursor);
             surface.unread_replies = self.unread_replies(surface.id, cursor);
             surface.marked_unread = self.marked.contains(&surface.id);
+            surface.pin = self.live_pin(&surface);
             surfaces.push(surface);
         }
         surfaces
+    }
+
+    fn live_pin(&self, surface: &Surface) -> Option<Pin> {
+        let pin = self.pins.get(&surface.id).copied()?;
+        let holds = pin.until > self.now
+            && on_mention(surface, pin.agent_id)
+            && self.archived_ident(pin.agent_id).is_none();
+        holds.then_some(pin)
+    }
+
+    fn store_pin(&mut self, surface: SurfaceId, agent: Option<AgentId>) {
+        match agent {
+            Some(agent_id) => {
+                let until = self.now + PIN_LASTS;
+                self.pins.insert(surface, Pin { agent_id, until });
+            }
+            None => {
+                self.pins.remove(&surface);
+            }
+        }
+    }
+
+    fn set_pin(&mut self, surface: SurfaceId, agent: Option<AgentId>) {
+        let before = self.pins.get(&surface).copied();
+        self.store_pin(surface, agent);
+        if self.pins.get(&surface).copied() != before {
+            self.announce_surface(surface);
+        }
     }
 
     fn groups_view(&self) -> Vec<Group> {
@@ -2010,6 +2081,28 @@ impl World {
             Some(Value::Bool(muted)) => Some(*muted),
             Some(_) => return Err(ApiError::Invalid("muted must be a boolean".into())),
         };
+        let pinned = match json.get("pin_agent_id") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(raw) => {
+                let agent = raw.as_i64().map(AgentId);
+                let wired = &self.surfaces[index];
+                match agent {
+                    Some(agent) if wired.lead_agent_id == Some(agent) => Some(None),
+                    Some(agent)
+                        if on_mention(wired, agent) && self.archived_ident(agent).is_none() =>
+                    {
+                        Some(Some(agent))
+                    }
+                    Some(_) => return Err(ApiError::Invalid("the agent is not wired here".into())),
+                    None => {
+                        return Err(ApiError::Invalid(
+                            "pin_agent_id must be an agent id or null".into(),
+                        ));
+                    }
+                }
+            }
+        };
         if let Some(group) = json.get("group_id") {
             let group = match group.as_i64() {
                 Some(raw) => {
@@ -2039,6 +2132,9 @@ impl World {
         }
         if let Some(muted) = muted {
             self.surfaces[index].muted = muted;
+        }
+        if let Some(pinned) = pinned {
+            self.store_pin(surface, pinned);
         }
         self.announce_surface(surface);
         self.surface_view(surface)
@@ -3390,6 +3486,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread_replies: 0,
             marked_unread: false,
             muted: false,
+            pin: None,
         },
         Surface {
             id: SurfaceId(2),
@@ -3418,6 +3515,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread_replies: 0,
             marked_unread: false,
             muted: false,
+            pin: None,
         },
         Surface {
             id: SurfaceId(3),
@@ -3446,6 +3544,7 @@ fn seed_surfaces() -> Vec<Surface> {
             unread_replies: 0,
             marked_unread: false,
             muted: false,
+            pin: None,
         },
     ]
 }
@@ -3994,6 +4093,31 @@ mod tests {
             home.archived_at.is_some(),
             "unarchiving leaves the surface archived"
         );
+    }
+
+    #[test]
+    fn archiving_a_pinned_agent_clears_its_pin_and_says_so() {
+        let (mock, client) = stepped();
+        let general = SurfaceId(1);
+        let mention = WiringChange {
+            role: Role::Mention,
+            listens: true,
+        };
+        block_on(client.set_wiring(general, AgentId(2), mention)).expect("Home is wired");
+        block_on(client.update_surface(general, &hand_to(Change::Set(AgentId(2)))))
+            .expect("pinned");
+        let mut connection = connected(&mock, &client, vec![general]);
+        drain(&mut connection);
+        archive(&client, 2, true).expect("Home is archived");
+        let mut pins = Vec::new();
+        for frame in drain(&mut connection) {
+            if let Frame::SurfaceUpdated(update) = frame
+                && update.surface.id == general
+            {
+                pins.push(update.surface.pin);
+            }
+        }
+        assert_eq!(pins, vec![None]);
     }
 
     #[test]
@@ -4800,6 +4924,84 @@ mod tests {
         assert!(matches!(not_bool, Err(ApiError::Invalid(_))));
     }
 
+    fn pin_of(client: &Client) -> Option<Pin> {
+        block_on(client.surfaces()).expect("surfaces")[0].pin
+    }
+
+    fn hand_to(agent: Change<AgentId>) -> SurfacePatch {
+        SurfacePatch {
+            display_name: Change::Keep,
+            archived: None,
+            group_id: Change::Keep,
+            muted: None,
+            pin_agent_id: agent,
+        }
+    }
+
+    #[test]
+    fn a_mention_pins_the_agent_and_the_next_plain_message_goes_to_it() {
+        let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+        let client = Client::mock(&mock);
+        let say = |addressed_agent_id| {
+            let post = Post {
+                text: "any news?".into(),
+                addressed_agent_id,
+                reply_to_message_id: None,
+                client_message_id: ClientMessageId::random(),
+            };
+            block_on(client.post(SurfaceId(1), &post))
+                .expect("posted")
+                .agent_id
+        };
+        assert_eq!(pin_of(&client), None);
+        assert_eq!(say(None), Some(AgentId(1)));
+        assert_eq!(say(Some(AgentId(3))), Some(AgentId(3)));
+        assert_eq!(pin_of(&client).map(|pin| pin.agent_id), Some(AgentId(3)));
+        assert_eq!(say(None), Some(AgentId(3)));
+        assert_eq!(say(Some(AgentId(1))), Some(AgentId(1)));
+        assert_eq!(pin_of(&client), None, "addressing the lead ends it");
+        assert_eq!(say(None), Some(AgentId(1)));
+    }
+
+    #[test]
+    fn a_pin_is_set_and_cleared_by_a_patch_and_refused_for_a_stranger() {
+        let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+        let client = Client::mock(&mock);
+        let general = SurfaceId(1);
+        let pinned = block_on(client.update_surface(general, &hand_to(Change::Set(AgentId(3)))))
+            .expect("pinned");
+        assert_eq!(pinned.pin.map(|pin| pin.agent_id), Some(AgentId(3)));
+        let kept = block_on(client.update_surface(general, &hand_to(Change::Keep))).expect("kept");
+        assert_eq!(kept.pin, pinned.pin, "an absent field changes nothing");
+        for stranger in [AgentId(4), AgentId(99)] {
+            let refused = block_on(client.update_surface(general, &hand_to(Change::Set(stranger))));
+            let Err(ApiError::Invalid(_)) = refused else {
+                panic!("an agent not wired here is refused, got {refused:?}");
+            };
+        }
+        assert_eq!(pin_of(&client), pinned.pin, "a refusal keeps the pin");
+        let lead = block_on(client.update_surface(general, &hand_to(Change::Set(AgentId(1)))))
+            .expect("the lead clears it");
+        assert_eq!(lead.pin, None);
+        block_on(client.update_surface(general, &hand_to(Change::Set(AgentId(3)))))
+            .expect("pinned again");
+        let cleared = block_on(client.update_surface(general, &hand_to(Change::Clear)))
+            .expect("null clears it");
+        assert_eq!(cleared.pin, None);
+    }
+
+    #[test]
+    fn an_expired_pin_and_one_on_an_unwired_agent_read_as_none() {
+        let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+        let client = Client::mock(&mock);
+        mock.pin(SurfaceId(1), AgentId(3), datetime!(2026-10-03 00:00 UTC));
+        assert_eq!(pin_of(&client), None);
+        mock.pin(SurfaceId(1), AgentId(3), datetime!(2027-10-03 00:00 UTC));
+        assert!(pin_of(&client).is_some());
+        block_on(client.remove_wiring(SurfaceId(1), AgentId(3))).expect("unwired");
+        assert_eq!(pin_of(&client), None);
+    }
+
     #[test]
     fn a_surface_is_muted_and_unmuted_and_only_by_a_boolean() {
         let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
@@ -4809,6 +5011,7 @@ mod tests {
             archived: None,
             group_id: Change::Keep,
             muted,
+            pin_agent_id: Change::Keep,
         };
         assert!(!block_on(client.surfaces()).expect("surfaces")[0].muted);
         let muted =

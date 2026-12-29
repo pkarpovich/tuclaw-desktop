@@ -610,7 +610,23 @@ fn reading_older() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-reading-older", after)])
 }
 
-const SCENES: [(&str, Scene); 15] = [
+fn pinned_agent() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let window = stage.open();
+    stage
+        .mock
+        .pin(SurfaceId(1), AgentId(3), datetime!(2026-10-03 16:24 UTC));
+    stage.deliver();
+    let row = stage.shot(window);
+    stage.click(window, 378., 692.)?;
+    Ok(vec![
+        ("general-pinned-agent", row),
+        ("general-pinned-agent-menu", stage.shot(window)),
+    ])
+}
+
+const SCENES: [(&str, Scene); 16] = [
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),
@@ -626,6 +642,7 @@ const SCENES: [(&str, Scene); 15] = [
     ("channel settings", channel_settings),
     ("selected text", selected_text),
     ("reading older", reading_older),
+    ("pinned agent", pinned_agent),
 ];
 
 fn baselines() -> PathBuf {
