@@ -16,7 +16,8 @@
   "display_name": null,
   "group_id": null,
   "archived_at": null,
-  "muted": false
+  "muted": false,
+  "pin": {"agent_id": 3, "until": "2026-10-03T15:56:00Z"}
 }, {
   "id": 4,
   "kind": "channel",
@@ -34,5 +35,6 @@
   "display_name": "Torrents",
   "group_id": 2,
   "archived_at": "2026-10-05T08:00:00Z",
-  "muted": true
+  "muted": true,
+  "pin": null
 }]

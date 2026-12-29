@@ -162,6 +162,13 @@ pub struct Draft {
     pub files: Vec<Picked>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub agent: AgentId,
+    pub until: OffsetDateTime,
+    pub lead: Option<AgentId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mention {
     pub agent: AgentId,
@@ -497,6 +504,7 @@ impl AppState {
                 archived: None,
                 group_id: v3::Change::Keep,
                 muted: None,
+                pin_agent_id: v3::Change::Keep,
             },
             cx,
         );
@@ -510,6 +518,7 @@ impl AppState {
                 archived: Some(archived),
                 group_id: v3::Change::Keep,
                 muted: None,
+                pin_agent_id: v3::Change::Keep,
             },
             cx,
         );
@@ -531,6 +540,7 @@ impl AppState {
                     None => v3::Change::Clear,
                 },
                 muted: None,
+                pin_agent_id: v3::Change::Keep,
             },
             cx,
         );
@@ -544,9 +554,105 @@ impl AppState {
                 archived: None,
                 group_id: v3::Change::Keep,
                 muted: Some(muted),
+                pin_agent_id: v3::Change::Keep,
             },
             cx,
         );
+    }
+
+    pub fn hand_to(&mut self, agent: AgentId, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected else {
+            return;
+        };
+        self.patch_channel(
+            channel,
+            v3::SurfacePatch {
+                display_name: v3::Change::Keep,
+                archived: None,
+                group_id: v3::Change::Keep,
+                muted: None,
+                pin_agent_id: v3::Change::Set(link::v3_agent_id(agent)),
+            },
+            cx,
+        );
+    }
+
+    pub fn hand_to_lead(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected else {
+            return;
+        };
+        self.patch_channel(
+            channel,
+            v3::SurfacePatch {
+                display_name: v3::Change::Keep,
+                archived: None,
+                group_id: v3::Change::Keep,
+                muted: None,
+                pin_agent_id: v3::Change::Clear,
+            },
+            cx,
+        );
+    }
+
+    pub fn holder(&self) -> Option<Holder> {
+        let surface = link::surface_id(self.selected?);
+        if let Some(quoted) = self.replying() {
+            match quoted.author {
+                Author::Agent(_) => return None,
+                Author::User => {}
+                Author::System => {}
+            }
+        }
+        let mut found = None;
+        for candidate in &self.surfaces {
+            if candidate.id == surface {
+                found = Some(candidate);
+            }
+        }
+        let found = found?;
+        let v3::Pin { agent_id, until } = found.pin?;
+        if until <= crate::local::now() {
+            return None;
+        }
+        Some(Holder {
+            agent: link::agent_id(agent_id),
+            until,
+            lead: found.lead_agent_id.map(link::agent_id),
+        })
+    }
+
+    pub fn answerers(&self) -> Vec<Mention> {
+        let mut first = Vec::new();
+        let mut rest = Vec::new();
+        let lead = self.holder().and_then(|holder| holder.lead);
+        for mention in self.mention_candidates("") {
+            if Some(mention.agent) == lead {
+                first.push(mention);
+            } else {
+                rest.push(mention);
+            }
+        }
+        first.append(&mut rest);
+        first
+    }
+
+    pub fn has_pin(&self) -> bool {
+        for surface in &self.surfaces {
+            if surface.pin.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn age_pins(&mut self, cx: &mut Context<Self>) {
+        let now = crate::local::now();
+        for surface in &mut self.surfaces {
+            if surface.pin.is_some_and(|pin| pin.until <= now) {
+                surface.pin = None;
+            }
+        }
+        cx.notify();
     }
 
     fn patch_channel(

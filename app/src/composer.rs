@@ -1,9 +1,10 @@
 use anyhow::Result;
 use gpui::{
-    App, BoxShadow, ClipboardEntry, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyBinding, PathPromptOptions, Render, SharedString, Subscription, Window,
-    actions, div, prelude::*, px,
+    Anchor, App, BoxShadow, ClipboardEntry, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyBinding, PathPromptOptions, Render, SharedString, Subscription,
+    Window, actions, div, prelude::*, px,
 };
+use gpui_kit::base::Popover;
 use gpui_kit::base::input::{
     Enter, Escape, IndentInline, MoveDown, MoveUp, Paste, Textarea, TextareaState,
 };
@@ -11,11 +12,15 @@ use gpui_kit::base::input::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::control::{self, button, row_button};
+use time::OffsetDateTime;
+
+use crate::control::{self, AvatarSize, avatar, button, row_button};
 use crate::files::{self, Picked};
 use crate::icon::{Glyph, icon, spinner};
+use crate::local;
 use crate::message;
 use crate::plain;
+use crate::settings_panel::{face_of, menu_frame};
 use crate::state::{AppState, Draft, Mention, Recording, Returned};
 use crate::theme;
 
@@ -590,6 +595,164 @@ impl Composer {
         Some(div().child(list))
     }
 
+    fn holder_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let entity = self.state.clone()?;
+        let state = entity.read(cx);
+        let holder = state.holder()?;
+        if addressee(&self.input.read(cx).value(), &self.picked).is_some() {
+            return None;
+        }
+        let people = state.people();
+        let name = people.agent(holder.agent)?.name.clone();
+        let lead = holder
+            .lead
+            .and_then(|lead| people.agent(lead))
+            .map(|lead| lead.name.clone());
+        let left = time_left(holder.until, local::now());
+        let mut choices = Vec::new();
+        for mention in state.answerers() {
+            let face = face_of(&people, mention.agent);
+            choices.push((mention, face));
+        }
+        let chip = button("composer-holder")
+            .accessibility_label(format!("{name} answers next. Choose another agent"))
+            .flex_none()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .bg(theme::accent_wash())
+            .border_1()
+            .border_color(theme::accent_soft())
+            .hover(|style| style.bg(theme::accent_soft()))
+            .text_size(px(13.))
+            .text_color(theme::accent())
+            .child(div().text_color(theme::text_label()).child("To"))
+            .child(avatar(face_of(&people, holder.agent), AvatarSize::Stack))
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .truncate()
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(name)),
+            )
+            .child(icon(Glyph::Open, px(12.), theme::accent()));
+        let remaining = left.clone();
+        let chooser = entity.clone();
+        let menu = Popover::new("composer-holder-menu")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.))
+            .trigger(chip)
+            .content(move |_popover, _window, cx| {
+                let popover = cx.entity();
+                let mut menu = menu_frame().w(px(280.)).child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .text_size(px(11.5))
+                        .text_color(theme::text_label())
+                        .child("NEXT MESSAGE GOES TO"),
+                );
+                for (mention, face) in &choices {
+                    let agent = mention.agent;
+                    let chosen = agent == holder.agent;
+                    let hint = if Some(agent) == holder.lead {
+                        "Lead · answers by default".to_string()
+                    } else if chosen {
+                        format!("On mention · {remaining}")
+                    } else {
+                        "On mention".to_string()
+                    };
+                    let state = chooser.clone();
+                    let popover = popover.clone();
+                    let mut row = row_button(format!("composer-holder-{}", mention.ident))
+                        .w_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .hover(|style| style.bg(theme::sunken()))
+                        .on_click(move |_event, window, cx| {
+                            state.update(cx, |state, cx| {
+                                if Some(agent) == holder.lead {
+                                    state.hand_to_lead(cx);
+                                } else if !chosen {
+                                    state.hand_to(agent, cx);
+                                }
+                            });
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                        })
+                        .child(avatar(face.clone(), AvatarSize::Header))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .text_color(theme::text_primary())
+                                        .child(SharedString::from(mention.name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::text_secondary())
+                                        .child(SharedString::from(hint)),
+                                ),
+                        );
+                    if chosen {
+                        row = row.bg(theme::sunken()).child(icon(
+                            Glyph::Done,
+                            px(14.),
+                            theme::accent(),
+                        ));
+                    }
+                    menu = menu.child(row);
+                }
+                menu
+            });
+        let mut row = div()
+            .debug_selector(|| "composer-holder-row".to_string())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(11.))
+            .pt(px(10.))
+            .text_size(px(12.5))
+            .child(menu)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(theme::text_label())
+                    .child(SharedString::from(left)),
+            );
+        if let Some(lead) = lead {
+            row = row.child(
+                button("composer-holder-clear")
+                    .flex_none()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::sunken()))
+                    .text_color(theme::text_secondary())
+                    .on_click(move |_event, _window, cx| {
+                        entity.update(cx, |state, cx| state.hand_to_lead(cx))
+                    })
+                    .child(icon(Glyph::Close, px(12.), theme::text_secondary()))
+                    .child(SharedString::from(format!("Back to {lead}"))),
+            );
+        }
+        Some(row)
+    }
+
     fn reply_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (name, text) = {
             let state = self.state.as_ref()?.read(cx);
@@ -694,6 +857,7 @@ impl Composer {
     }
 
     fn feed_shape(&self, sendable: Sendable, cx: &mut Context<Self>) -> impl IntoElement {
+        let holder = self.holder_row(cx);
         let reply = self.reply_bar(cx);
         let mentions = self.mention_menu(cx);
         let remover = cx.entity();
@@ -722,6 +886,7 @@ impl Composer {
                     .flex()
                     .flex_col()
                     .children(mentions)
+                    .children(holder)
                     .children(reply)
                     .children(chips)
                     .children(status)
@@ -877,6 +1042,11 @@ fn addressee(body: &str, picked: &[Mention]) -> Option<tuclaw_core::model::Agent
     first.map(|(_at, agent)| agent)
 }
 
+fn time_left(until: OffsetDateTime, now: OffsetDateTime) -> String {
+    let seconds = (until - now).whole_seconds().max(1);
+    format!("{} min left", (seconds + 59) / 60)
+}
+
 fn clip(text: &str) -> String {
     if text.chars().count() <= QUOTE_LIMIT {
         return text.to_string();
@@ -990,6 +1160,16 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].body, "ask @magnet_feed any news?");
         assert_eq!(sent[0].addressed, Some(AgentId(3)));
+    }
+
+    #[test]
+    fn the_time_left_rounds_up_to_whole_minutes() {
+        let now = time::macros::datetime!(2026-10-03 16:00 UTC);
+        let left = |seconds| super::time_left(now + time::Duration::seconds(seconds), now);
+        assert_eq!(left(1800), "30 min left");
+        assert_eq!(left(1799), "30 min left");
+        assert_eq!(left(61), "2 min left");
+        assert_eq!(left(1), "1 min left");
     }
 
     #[gpui::test]

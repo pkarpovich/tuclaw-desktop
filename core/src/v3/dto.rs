@@ -353,6 +353,30 @@ pub struct Surface {
     /// Whether the user muted it: its activity is silent and only replies count on it.
     #[serde(default)]
     pub muted: bool,
+    /// The agent that answers unaddressed messages in place of the lead for now.
+    #[serde(default)]
+    pub pin: Option<Pin>,
+}
+
+/// An agent holding a surface's conversation: until it runs out, an unaddressed message goes to
+/// it and not to the lead.
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::v3::{AgentId, Pin};
+///
+/// let pin: Pin =
+///     serde_json::from_str(r#"{"agent_id": 3, "until": "2026-10-03T16:30:00Z"}"#).unwrap();
+/// assert_eq!(pin.agent_id, AgentId(3));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    /// The agent that answers.
+    pub agent_id: AgentId,
+    /// When the lead answers again, unless a new message extends it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
 }
 
 /// Identifies a sidebar group.
@@ -427,6 +451,7 @@ impl<T: Serialize> Serialize for Change<T> {
 ///     archived: None,
 ///     group_id: Change::Set(GroupId(2)),
 ///     muted: None,
+///     pin_agent_id: Change::Keep,
 /// };
 /// assert_eq!(
 ///     serde_json::to_string(&patch).unwrap(),
@@ -447,6 +472,9 @@ pub struct SurfacePatch {
     /// Mutes or unmutes the surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+    /// Hands unaddressed messages to an agent wired on mention; cleared, the lead answers.
+    #[serde(skip_serializing_if = "Change::is_keep")]
+    pub pin_agent_id: Change<AgentId>,
 }
 
 /// The body of `POST /groups`.
@@ -1708,10 +1736,19 @@ mod tests {
             unread_replies,
             marked_unread,
             muted,
+            pin,
         } = &surfaces[0];
         assert_eq!(*unread_replies, 1);
         assert!(!*marked_unread);
         assert!(!*muted);
+        assert_eq!(
+            *pin,
+            Some(Pin {
+                agent_id: AgentId(3),
+                until: datetime!(2026-10-03 15:56:00 UTC),
+            })
+        );
+        assert_eq!(surfaces[1].pin, None);
         assert!(surfaces[1].muted);
         assert!(surfaces[1].marked_unread);
         assert_eq!(*last_read_message_id, Some(MessageId(9191)));
