@@ -15,6 +15,7 @@ use crate::control::{self, button};
 use crate::feed::{self, Feed};
 use crate::icon::{Glyph, icon};
 use crate::inspector::{self, InspectorActions, InspectorInput, OnClose, OnFilter};
+use crate::local;
 use crate::profile_panel::ProfilePanel;
 use crate::runlog::OnDisclose;
 use crate::settings_panel::{self, SettingsPanel};
@@ -26,6 +27,7 @@ enum SlotPanel {
     Channel(Entity<ChannelPanel>),
 }
 use crate::sidebar::Sidebar;
+use crate::stamp::Stamp;
 use crate::state::{AppState, Link, SidebarVisibility, StateEvent, View};
 use crate::theme;
 use crate::viewer;
@@ -66,6 +68,7 @@ pub struct Shell {
     copy_menu: Option<CopyMenu>,
     viewer_focus: FocusHandle,
     titlebar: Titlebar,
+    stamp: Option<Stamp>,
     _observation: Subscription,
     _events: Subscription,
 }
@@ -125,6 +128,7 @@ impl Shell {
             copy_menu: None,
             viewer_focus: cx.focus_handle(),
             titlebar: Titlebar::Shown,
+            stamp: None,
             _observation: observation,
             _events: events,
         }
@@ -384,6 +388,32 @@ impl Shell {
             .child(icon(Glyph::Sidebar, px(16.), theme::text_secondary()))
     }
 
+    pub fn with_stamp(mut self, stamp: Option<Stamp>) -> Shell {
+        self.stamp = stamp;
+        self
+    }
+
+    fn stamp_slot(&self) -> Div {
+        let slot = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .justify_end()
+            .px(px(12.));
+        let Some(stamp) = &self.stamp else {
+            return slot;
+        };
+        slot.child(
+            div()
+                .debug_selector(|| "bar-build".to_string())
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(theme::text_muted())
+                .child(SharedString::from(stamp.text(local::now()))),
+        )
+    }
+
     fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.state.read(cx).sidebar();
         let lights_end = GUTTER + CONTENT_INSET + TRAFFIC_LIGHTS_WIDTH + TRAFFIC_LIGHTS_GAP;
@@ -467,7 +497,7 @@ impl Shell {
                     .pl(px(TITLE_INSET))
                     .child(lead),
             )
-            .child(div().flex_1())
+            .child(self.stamp_slot())
             .child(
                 div()
                     .flex()
@@ -694,6 +724,21 @@ mod tests {
         state.update(cx, |state, cx| state.close_picture(cx));
         cx.run_until_parked();
         assert_eq!(titlebar(&shell, cx), super::Titlebar::Shown);
+    }
+
+    #[gpui::test]
+    fn the_bar_shows_the_build_only_when_it_is_given_one(cx: &mut TestAppContext) {
+        let (_mock, state) = loaded(cx);
+        let built = state.clone();
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(built, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bar-build").is_none());
+        shell.update(cx, |shell, cx| {
+            shell.stamp = Some(crate::stamp::Stamp::new("9724fdb", crate::local::now()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bar-build").is_some());
     }
 
     fn shell(cx: &mut TestAppContext) -> (Entity<AppState>, &mut VisualTestContext) {

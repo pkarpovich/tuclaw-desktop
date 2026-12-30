@@ -56,7 +56,7 @@ mkdir -p $app/Contents/MacOS $app/Contents/Resources; or exit 1
 cp target/release/tuclaw-desktop $app/Contents/MacOS/tuclaw-desktop; or exit 1
 
 sed -e "s/@VERSION@/$app_version/" -e "s/@BUILD@/$build/" -e "s/@COMMIT@/$commit/" -e "s/@MIN_MACOS@/$min_macos/" \
-    -e "s/@NAME@/$name/" -e "s/@BUNDLE_ID@/$bundle_id/" \
+    -e "s/@NAME@/$name/" -e "s/@BUNDLE_ID@/$bundle_id/" -e "s/@BUILT@/"(date +%s)"/" \
     app/resources/Info.plist > $app/Contents/Info.plist; or exit 1
 plutil -lint -s $app/Contents/Info.plist; or exit 1
 

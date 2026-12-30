@@ -35,6 +35,7 @@ pub mod runlog;
 pub mod settings_panel;
 pub mod shell;
 pub mod sidebar;
+pub mod stamp;
 pub mod state;
 #[cfg(test)]
 mod testing;
@@ -50,6 +51,7 @@ use gpui_kit::base::Root;
 use failure::Startup;
 use link::Config;
 use shell::Shell;
+use stamp::Stamp;
 
 pub fn run() {
     let startup = failure::start(Config::from_env());
@@ -77,7 +79,9 @@ pub fn run() {
                     state.update(cx, |state, cx| state.start(cx));
                     notify::attach(&state, notify::system(), cx);
                     let opening = cx.open_window(options, |window, cx| {
-                        let shell = cx.new(|cx| Shell::new(state, window, cx));
+                        let shell = cx.new(|cx| {
+                            Shell::new(state, window, cx).with_stamp(Stamp::of_preview())
+                        });
                         cx.new(|cx| Root::new(shell, window, cx))
                     });
                     show(opening, cx);
