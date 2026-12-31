@@ -2950,6 +2950,11 @@ impl World {
         self.guests.remove(index);
         let index = self.agent_index(agent)?;
         self.agents[index].archived_at = Some(self.now);
+        for known in &mut self.surfaces {
+            if known.id == surface {
+                known.agents.retain(|wiring| wiring.agent_id != agent);
+            }
+        }
         self.announce_surface(surface);
         Ok(Value::Null)
     }

@@ -772,7 +772,7 @@ A guest is an agent whose turns a remote session makes: the user gives the sessi
 
 **`DELETE /surfaces/{id}/guests/{agent_id}`** ends a visit: `204`. Whoever waits for the guest's answer gets the usual failure. `404` when the agent is not a guest in this channel now.
 
-**Refusals.** A guest comes back only by a new link, and it stays a `mention` agent of its one channel. `PATCH /agents/{id}` with `archived`, `model` or `warm`, `PUT /surfaces/{id}/agents/{agent_id}` as a lead or on another channel, and `DELETE /surfaces/{id}/agents/{agent_id}` answer `409 conflict` for it. `description` and `listens` can change.
+**Refusals.** A guest comes back only by a new link, and it stays a `mention` agent of its one channel. `PATCH /agents/{id}` with `archived`, `model` or `warm`, `PUT /surfaces/{id}/agents/{agent_id}` as a lead or on another channel, and `DELETE /surfaces/{id}/agents/{agent_id}` answer `409 conflict` for it. The wiring goes away by itself when the visit ends. `description` and `listens` can change.
 
 A question to a guest fails after 2 hours without an answer. A guest without a call for 48 hours is removed.
 
