@@ -2907,10 +2907,11 @@ impl World {
         let mut newest_first = self.messages.clone();
         newest_first.sort_by_key(|message| std::cmp::Reverse(message.id));
         for message in &newest_first {
+            let text = spoken(message);
             let mut everything = true;
             for root in &roots {
                 let mut has = false;
-                for word in message.text.split(|letter: char| !letter.is_alphanumeric()) {
+                for word in text.split(|letter: char| !letter.is_alphanumeric()) {
                     if word.to_lowercase().starts_with(root) {
                         has = true;
                     }
@@ -2935,7 +2936,7 @@ impl World {
                 surface_id: message.surface_id,
                 author: message.author,
                 created_at: message.created_at,
-                snippet: snippet(&message.text, &roots),
+                snippet: snippet(spoken(message), &roots),
             });
         }
         to_json(&SearchPage {
@@ -3538,6 +3539,16 @@ fn word_root(word: &str) -> String {
     let length = word.chars().count();
     let kept = if length > 5 { length - 2 } else { length };
     word.chars().take(kept).collect()
+}
+
+fn spoken(message: &Message) -> &str {
+    if !message.text.starts_with("[Voice message") {
+        return &message.text;
+    }
+    match message.text.split_once(']') {
+        Some((_header, transcript)) => transcript.trim_start(),
+        None => &message.text,
+    }
 }
 
 fn snippet(text: &str, roots: &[String]) -> Vec<SnippetPart> {

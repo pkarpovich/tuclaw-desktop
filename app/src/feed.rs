@@ -700,13 +700,14 @@ impl Feed {
 
     fn land(&mut self, cx: &mut Context<Self>) {
         let target = self.state.read(cx).target();
-        match target.and_then(|target| self.position(target)) {
-            Some(index) => {
+        let found = target.and_then(|target| Some((target, self.position(target)?)));
+        match found {
+            Some((target, index)) => {
                 self.jump_to(index, cx);
                 self._settle = Some(cx.spawn(async move |feed, cx| {
                     cx.background_executor().timer(LAYOUT_PAUSE).await;
                     feed.update(cx, |feed, cx| {
-                        feed.show_context(index);
+                        feed.show_context(target);
                         cx.notify();
                     })
                     .ok();
@@ -716,8 +717,11 @@ impl Feed {
         }
     }
 
-    fn show_context(&mut self, target: usize) {
-        let Some(bounds) = self.list.bounds_for_item(target) else {
+    fn show_context(&mut self, target: MessageId) {
+        let bounds = self
+            .position(target)
+            .and_then(|index| self.list.bounds_for_item(index));
+        let Some(bounds) = bounds else {
             return;
         };
         let above = bounds.top() - self.list.viewport_bounds().top();

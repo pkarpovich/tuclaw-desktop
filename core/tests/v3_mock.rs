@@ -528,6 +528,17 @@ fn a2a_keeps_two_runs_live_on_one_surface() {
 }
 
 #[test]
+fn search_reads_a_voice_transcript_without_its_header() {
+    let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+    let client = Client::mock(&mock);
+    let header = block_on(client.search("voice", None)).expect("search");
+    assert_eq!(header.total, 0);
+    let spoken = block_on(client.search("сериалов", None)).expect("search");
+    assert_eq!(spoken.total, 1);
+    assert!(!spoken.results[0].snippet[0].text.starts_with('['));
+}
+
+#[test]
 fn search_finds_every_word_and_the_window_around_a_result_has_no_gap() {
     let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
     let client = Client::mock(&mock);

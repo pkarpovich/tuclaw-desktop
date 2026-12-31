@@ -48,6 +48,7 @@ pub enum Mode {
     Open {
         view: View,
         channel: Option<ChannelId>,
+        window: u64,
     },
 }
 
@@ -69,11 +70,19 @@ pub struct Search {
     pub channels: usize,
     pub more: bool,
     pub phase: Phase,
+    pub unopened: Option<String>,
     pub chosen: Option<MessageId>,
     pub asked: u64,
 }
 
 impl Search {
+    pub fn forget_results(&mut self) {
+        self.results.clear();
+        self.total = 0;
+        self.channels = 0;
+        self.more = false;
+    }
+
     fn position(&self) -> Option<usize> {
         for (index, found) in self.results.iter().enumerate() {
             if Some(found.message) == self.chosen {
@@ -94,6 +103,9 @@ impl Search {
     }
 
     fn summary(&self) -> String {
+        if let Some(reason) = &self.unopened {
+            return reason.clone();
+        }
         match &self.phase {
             Phase::Idle => String::new(),
             Phase::Loading => "Searching…".to_string(),
@@ -182,7 +194,8 @@ impl SearchView {
                     return;
                 }
                 match state.search().chosen {
-                    Some(_) => state.stay_in_channel(cx),
+                    Some(chosen) if state.target() == Some(chosen) => state.stay_in_channel(cx),
+                    Some(chosen) => state.choose_result(chosen, cx),
                     None => state.step_result(Direction::Down, cx),
                 }
             }),
@@ -477,12 +490,13 @@ mod tests {
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use tuclaw_core::model::MessageId;
-    use tuclaw_core::v3::{AgentId, MockTransport, SurfaceId};
+    use tuclaw_core::v3::{self, AgentId, AuthorKind, MessageKind, MockTransport, Seed, SurfaceId};
 
     use super::Phase;
+    use crate::files::Picked;
     use crate::shell::{self, Shell};
-    use crate::state::{Ahead, AppState, View};
-    use crate::testing::{channel_named, loaded, long_world, play, seeded};
+    use crate::state::{Ahead, AppState, Direction, Draft, Link, StateEvent, View};
+    use crate::testing::{FakeRecorder, channel_named, loaded, long_world, play, seeded};
 
     fn searched<'a>(
         cx: &'a mut TestAppContext,
@@ -661,23 +675,330 @@ mod tests {
         });
     }
 
+    fn unread(state: &Entity<AppState>, cx: &mut VisualTestContext, surface: i64) -> usize {
+        state.read_with(cx, |state, _cx| {
+            let mut unread = 0;
+            for candidate in state.channels() {
+                if candidate.id == crate::link::channel_id(SurfaceId(surface)) {
+                    unread = candidate.unread;
+                }
+            }
+            unread
+        })
+    }
+
+    fn archive_with_messages() -> Seed {
+        let mut seed = long_world(400);
+        for message in &mut seed.messages {
+            if message.id.0 <= 200 {
+                message.surface_id = SurfaceId(4);
+            }
+        }
+        seed
+    }
+
+    fn assert_each_once(ids: &[i64]) {
+        for pair in ids.windows(2) {
+            assert!(pair[0] < pair[1], "{ids:?}");
+        }
+    }
+
     #[gpui::test]
     fn an_old_window_does_not_read_the_channel(cx: &mut TestAppContext) {
+        let mut seed = long_world(400);
+        let mut second = seed.surfaces[0].clone();
+        second.id = SurfaceId(2);
+        second.name = "Kitchen".to_string();
+        seed.surfaces.push(second);
+        let (mock, state) = seeded(cx, seed);
+        for index in 0..80 {
+            mock.agent_posts(SurfaceId(2), AgentId(1), &format!("fresh {index}"));
+        }
+        play(&mock, cx);
+        let cx = searched(cx, &state, "fresh 20");
+        assert_eq!(unread(&state, cx, 2), 80);
+        state.update(cx, |state, cx| state.step_result(Direction::Down, cx));
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert!(state.attentive());
+            let mut shown = Vec::new();
+            for message in state.messages() {
+                shown.push(message.id);
+            }
+            state.mark_seen(shown, cx);
+        });
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(state.read_with(cx, |state, _cx| state.is_detached()));
+        assert_eq!(unread(&state, cx, 2), 80);
+    }
+
+    #[gpui::test]
+    fn choosing_a_result_twice_shows_every_message_once(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 13");
+        state.update(cx, |state, cx| {
+            state.choose_result(MessageId(137), cx);
+            state.choose_result(MessageId(13), cx);
+            state.choose_result(MessageId(137), cx);
+        });
+        cx.run_until_parked();
+        let ids = ids(&state, cx);
+        assert!(ids.contains(&137), "{ids:?}");
+        assert_each_once(&ids);
+    }
+
+    #[gpui::test]
+    fn escape_goes_back_to_an_archived_channel(cx: &mut TestAppContext) {
+        let (_mock, state) = seeded(cx, archive_with_messages());
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        click(cx, "search-open-channel");
+        let archived = state.read_with(cx, |state, _cx| state.selected());
+        cx.simulate_keystrokes("cmd-k");
+        state.update(cx, |state, cx| state.set_search("message 300".into(), cx));
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            state.choose_result(MessageId(300), cx);
+            state.leave_search(cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.selected(), archived);
+            assert!(!state.is_detached());
+        });
+        assert!(ids(&state, cx).contains(&200));
+    }
+
+    #[gpui::test]
+    fn a_visited_archived_channel_counts_in_no_badge(cx: &mut TestAppContext) {
+        let (mock, state) = seeded(cx, archive_with_messages());
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        let before = state.read_with(cx, |state, _cx| state.badge_count());
+        let alerts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let heard = alerts.clone();
+        let _listener = cx.update(|_window, cx| {
+            cx.subscribe(&state, move |_state, event: &StateEvent, _cx| {
+                if let StateEvent::Alert(_) = event {
+                    heard.set(heard.get() + 1);
+                }
+            })
+        });
+        mock.agent_posts(SurfaceId(4), AgentId(1), "from the archive");
+        play(&mock, cx);
+        assert_eq!(
+            state.read_with(cx, |state, _cx| state.badge_count()),
+            before
+        );
+        assert_eq!(alerts.get(), 0);
+    }
+
+    #[gpui::test]
+    fn a_failed_new_query_drops_the_old_results(cx: &mut TestAppContext) {
+        let (mock, state) = long(cx);
+        let cx = searched(cx, &state, "message");
+        mock.fail_next_call();
+        state.update(cx, |state, cx| state.set_search("message 1".into(), cx));
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(matches!(state.search().phase, Phase::Failed(_)));
+            assert!(state.search().results.is_empty());
+            assert!(!state.search().more);
+        });
+        assert!(cx.debug_bounds("search-more").is_none());
+    }
+
+    #[gpui::test]
+    fn a_result_that_fails_to_open_leaves_the_search_usable(cx: &mut TestAppContext) {
+        let (mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        mock.fail_next_call();
+        click(cx, "search-result-137");
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.search().phase, Phase::Ready);
+            assert!(state.search().unopened.is_some());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(state.is_searching());
+            assert_eq!(state.search().unopened, None);
+        });
+        assert!(ids(&state, cx).contains(&137));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!state.read_with(cx, |state, _cx| state.is_searching()));
+        assert!(ids(&state, cx).contains(&137));
+    }
+
+    #[gpui::test]
+    fn a_newest_page_that_fails_is_asked_for_again(cx: &mut TestAppContext) {
         let (mock, state) = long(cx);
         let cx = searched(cx, &state, "message 137");
         click(cx, "search-result-137");
-        mock.agent_posts(SurfaceId(1), AgentId(1), "unseen");
-        play(&mock, cx);
-        state.update(cx, |state, cx| state.read_to_newest(cx));
+        mock.fail_next_call();
+        state.update(cx, |state, cx| state.return_to_newest(cx));
         cx.run_until_parked();
-        let channel = channel_named(&state, cx, "General");
+        assert!(ids(&state, cx).is_empty());
+        cx.executor().advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+        assert!(ids(&state, cx).contains(&400));
+        state.read_with(cx, |state, _cx| assert_eq!(state.link(), &Link::Live));
+    }
+
+    #[gpui::test]
+    fn a_reply_stays_shown_when_another_window_opens(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        state.update(cx, |state, cx| state.start_reply(MessageId(399), cx));
+        click(cx, "search-result-137");
+        assert!(!ids(&state, cx).contains(&399));
+        assert!(cx.debug_bounds("composer-reply").is_some());
         state.read_with(cx, |state, _cx| {
+            assert_eq!(
+                state.replying().map(|message| message.id),
+                Some(MessageId(399))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn escape_without_a_choice_changes_nothing(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        click(cx, "search-open-channel");
+        let channel = channel_named(&state, cx, "General");
+        state.update(cx, |state, cx| state.mark_unread(channel, cx));
+        cx.run_until_parked();
+        let before = ids(&state, cx);
+        cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(ids(&state, cx), before);
+        state.read_with(cx, |state, _cx| {
+            assert!(!state.is_searching());
             for candidate in state.channels() {
                 if candidate.id == channel {
-                    assert_eq!(candidate.unread, 1);
+                    assert!(candidate.marked);
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn enter_opens_the_kept_choice_before_it_closes_the_search(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |state, _cx| state.is_searching()));
+        assert!(ids(&state, cx).contains(&137));
+    }
+
+    #[gpui::test]
+    fn escape_in_the_composer_closes_the_search(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        click(cx, "input-feed");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!state.read_with(cx, |state, _cx| state.is_searching()));
+    }
+
+    #[gpui::test]
+    fn the_conversation_keeps_room_beside_the_results(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(700.)));
+        cx.run_until_parked();
+        let card = cx.debug_bounds("content-card").expect("card");
+        let open = cx.debug_bounds("search-open-channel").expect("button");
+        assert!(open.right() <= card.right(), "{open:?} is outside {card:?}");
+    }
+
+    #[gpui::test]
+    fn files_from_an_old_window_go_to_the_end_of_the_channel(cx: &mut TestAppContext) {
+        let (mock, state) = long(cx);
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        let draft = Draft {
+            body: "with a file".to_string(),
+            addressed: None,
+            files: vec![Picked {
+                name: "notes.txt".to_string(),
+                bytes: b"notes".to_vec(),
+            }],
+        };
+        state.update(cx, |state, cx| state.send_draft(draft, cx).expect("sends"));
+        play(&mock, cx);
+        assert_each_once(&ids(&state, cx));
+        state.read_with(cx, |state, _cx| {
+            assert!(!state.is_detached());
+            let mut copies = 0;
+            for message in state.messages() {
+                if crate::message::source(&message.body) == "with a file" {
+                    copies += 1;
+                }
+            }
+            assert_eq!(copies, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_voice_message_from_an_old_window_goes_to_the_end(cx: &mut TestAppContext) {
+        let (mock, state) = long(cx);
+        state.update(cx, |state, _cx| {
+            state.set_recorder(Box::new(FakeRecorder::default()));
+        });
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        state.update(cx, |state, cx| {
+            state.start_recording(cx);
+            state.finish_recording(cx);
+        });
+        play(&mock, cx);
+        let ids = ids(&state, cx);
+        assert_each_once(&ids);
+        assert!(ids.contains(&400), "{ids:?}");
+        assert!(ids.last() > Some(&400), "{ids:?}");
+    }
+
+    #[gpui::test]
+    fn a_suggested_reply_from_an_old_window_goes_to_the_end(cx: &mut TestAppContext) {
+        let mut seed = long_world(400);
+        for message in &mut seed.messages {
+            if message.id.0 == 137 {
+                message.kind = MessageKind::Answer;
+                message.author = v3::Author {
+                    kind: AuthorKind::Agent,
+                    agent_id: Some(AgentId(1)),
+                };
+            }
+        }
+        let (mock, state) = seeded(cx, seed);
+        let cx = searched(cx, &state, "message 137");
+        click(cx, "search-result-137");
+        state.update(cx, |state, cx| {
+            state.offer(MessageId(137), "Yes please");
+            state.choose_reply(MessageId(137), "Yes please".to_string(), cx);
+        });
+        cx.run_until_parked();
+        play(&mock, cx);
+        let ids = ids(&state, cx);
+        assert!(!ids.contains(&137), "{ids:?}");
+        assert!(ids.contains(&400), "{ids:?}");
+        assert!(!state.read_with(cx, |state, _cx| state.is_detached()));
     }
 
     #[gpui::test]

@@ -1,9 +1,10 @@
 use gpui::{
     AnyElement, App, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
     IntoElement, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
-    Subscription, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    Subscription, Window, actions, anchored, deferred, div, point, prelude::*, px, relative,
 };
 use gpui_kit::base::TextSelection;
+use gpui_kit::base::input::Escape;
 
 use crate::agent_settings::Target;
 use crate::agents::{self, AgentsView};
@@ -319,6 +320,7 @@ impl Shell {
                 div()
                     .flex_none()
                     .w(px(search::WIDTH))
+                    .max_w(relative(0.55))
                     .min_h(px(0.))
                     .border_r_1()
                     .border_color(theme::hairline())
@@ -643,6 +645,9 @@ impl Render for Shell {
             .text_size(px(13.5))
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _window, cx| {
                 shell.state.update(cx, |state, cx| state.toggle_sidebar(cx));
+            }))
+            .on_action(cx.listener(|shell, _: &Escape, _window, cx| {
+                shell.state.update(cx, |state, cx| state.leave_search(cx));
             }))
             .on_mouse_down(
                 MouseButton::Right,

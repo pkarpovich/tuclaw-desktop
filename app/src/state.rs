@@ -33,6 +33,7 @@ use crate::runlog::{self, Disclosure, RunLog};
 use crate::search::{Found, Mode, Phase, Search, Shelf as Filed};
 
 const PAGE: u32 = 50;
+const PAGE_RETRY: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(200);
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 const ALERT_LIMIT: usize = 180;
@@ -216,6 +217,7 @@ pub struct AppState {
     ahead: Ahead,
     skipped: Option<MessageId>,
     target: Option<MessageId>,
+    window: u64,
     visiting: Option<ChannelId>,
     search: Search,
     runs: BTreeMap<RunId, Run>,
@@ -254,7 +256,7 @@ pub struct AppState {
     seen: HashSet<MessageId>,
     following: bool,
     held: Option<ChannelId>,
-    replying: Option<MessageId>,
+    replying: Option<Message>,
     window_active: bool,
     recording: Recording,
     playback: Option<Playback>,
@@ -293,6 +295,7 @@ impl AppState {
             ahead: Ahead::Newest,
             skipped: None,
             target: None,
+            window: 0,
             visiting: None,
             search: Search::default(),
             runs: BTreeMap::new(),
@@ -903,6 +906,9 @@ impl AppState {
         {
             return;
         }
+        if self.archived(channel).is_some() {
+            return;
+        }
         let reply = link::weight(message) == Weight::Reply;
         for candidate in &mut self.channels {
             if candidate.id == channel {
@@ -1403,8 +1409,8 @@ impl AppState {
             }
         };
         self.recording = Recording::Sending;
-        if self.selected == Some(channel) && self.is_detached() {
-            self.return_to_newest(cx);
+        if self.selected == Some(channel) {
+            self.leave_window(cx);
         }
         let request = self.client.post_voice(
             link::surface_id(channel),
@@ -1413,7 +1419,10 @@ impl AppState {
                 bytes,
                 addressed_agent_id: None,
                 client_message_id: ClientMessageId::random(),
-                reply_to_message_id: self.replying.take().map(link::v3_message_id),
+                reply_to_message_id: self
+                    .replying
+                    .take()
+                    .map(|quoted| link::v3_message_id(quoted.id)),
             },
         );
         cx.spawn(async move |this, cx| {
@@ -1474,7 +1483,7 @@ impl AppState {
         if files.len() > files::COUNT {
             bail!("a message takes at most {} files", files::COUNT);
         }
-        let reply_to = self.replying.take();
+        let reply_to = self.replying.take().map(|quoted| quoted.id);
         let post = Post {
             text: text.clone(),
             addressed_agent_id: addressed.map(link::v3_agent_id),
@@ -3023,7 +3032,7 @@ impl AppState {
         }
         if self.selected != Some(channel) {
             self.enter(channel);
-            self.visit(None);
+            self.visit(self.archived(channel));
             self.load_page(channel, cx);
         }
         cx.emit(StateEvent::SelectionChanged);
@@ -3054,6 +3063,7 @@ impl AppState {
     }
 
     fn unload(&mut self) {
+        self.window += 1;
         self.messages.clear();
         self.fires.clear();
         self.history = History::Unknown;
@@ -3068,6 +3078,15 @@ impl AppState {
         }
         self.visiting = archived;
         self.rebuild_channels();
+    }
+
+    fn archived(&self, channel: ChannelId) -> Option<ChannelId> {
+        for surface in &self.surfaces {
+            if link::channel_id(surface.id) == channel && surface.archived_at.is_some() {
+                return Some(channel);
+            }
+        }
+        None
     }
 
     pub fn is_detached(&self) -> bool {
@@ -3093,6 +3112,14 @@ impl AppState {
         cx.notify();
     }
 
+    fn leave_window(&mut self, cx: &mut Context<Self>) {
+        if !self.is_detached() {
+            return;
+        }
+        self.divider = None;
+        self.return_to_newest(cx);
+    }
+
     fn open_message(&mut self, found: &Found, cx: &mut Context<Self>) {
         let mut loaded = false;
         if self.selected == Some(found.channel) {
@@ -3104,6 +3131,7 @@ impl AppState {
         }
         self.view = View::Conversation;
         self.target = Some(found.message);
+        self.search.unopened = None;
         if loaded {
             cx.emit(StateEvent::Reveal(found.message));
             cx.notify();
@@ -3120,16 +3148,16 @@ impl AppState {
         }
         self.following = false;
         self.ahead = Ahead::Loading;
-        let (channel, target) = (found.channel, found.message);
+        let window = self.window;
         let request = self.client.messages_around(
-            link::surface_id(channel),
-            link::v3_message_id(target),
+            link::surface_id(found.channel),
+            link::v3_message_id(found.message),
             PAGE,
         );
         cx.spawn(async move |this, cx| {
             let page = request.await;
             this.update(cx, |state, cx| {
-                if state.selected == Some(channel) && state.target == Some(target) {
+                if state.window == window {
                     state.newer_loaded(page, cx);
                 }
             })
@@ -3150,6 +3178,7 @@ impl AppState {
             return;
         };
         let last = last.id;
+        let window = self.window;
         self.ahead = Ahead::Loading;
         let request =
             self.client
@@ -3157,8 +3186,7 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let page = request.await;
             this.update(cx, |state, cx| {
-                let still = state.messages.last().map(|message| message.id) == Some(last);
-                if state.selected == Some(channel) && still {
+                if state.window == window {
                     state.newer_loaded(page, cx);
                 }
             })
@@ -3177,7 +3205,7 @@ impl AppState {
             Err(error) => {
                 self.ahead = Ahead::More;
                 if self.messages.is_empty() {
-                    self.search.phase = Phase::Failed(failure_reason(&error));
+                    self.search.unopened = Some(failure_reason(&error));
                     self.return_to_newest(cx);
                 }
                 return;
@@ -3231,21 +3259,42 @@ impl AppState {
         self.search.mode = Mode::Open {
             view: self.view,
             channel: self.selected,
+            window: self.window,
         };
         cx.notify();
     }
 
     pub fn leave_search(&mut self, cx: &mut Context<Self>) {
-        let Mode::Open { view, channel } = self.search.mode else {
+        let Mode::Open {
+            view,
+            channel,
+            window,
+        } = self.search.mode
+        else {
             return;
         };
         self.search.mode = Mode::Closed;
         self.target = None;
-        if let Some(channel) = channel {
-            self.select(channel, cx);
+        if let Some(channel) = channel
+            && self.window != window
+        {
+            self.go_back(channel, cx);
         }
         self.view = view;
+        cx.emit(StateEvent::SelectionChanged);
         cx.notify();
+    }
+
+    fn go_back(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        if self.selected != Some(channel) {
+            if let Some(archived) = self.archived(channel) {
+                self.visit(Some(archived));
+            }
+            self.select(channel, cx);
+        }
+        if self.is_detached() {
+            self.return_to_newest(cx);
+        }
     }
 
     pub fn stay_in_channel(&mut self, cx: &mut Context<Self>) {
@@ -3263,11 +3312,9 @@ impl AppState {
         self.search.query = query.clone();
         self.search.asked += 1;
         self.search.chosen = None;
+        self.search.unopened = None;
         if query.is_empty() {
-            self.search.results.clear();
-            self.search.total = 0;
-            self.search.channels = 0;
-            self.search.more = false;
+            self.search.forget_results();
             self.search.phase = Phase::Idle;
             cx.notify();
             return;
@@ -3313,7 +3360,12 @@ impl AppState {
                 }
                 match page {
                     Ok(page) => state.results_loaded(before, page),
-                    Err(error) => state.search.phase = Phase::Failed(failure_reason(&error)),
+                    Err(error) => {
+                        if before.is_none() {
+                            state.search.forget_results();
+                        }
+                        state.search.phase = Phase::Failed(failure_reason(&error));
+                    }
                 }
                 cx.notify();
             })
@@ -3393,9 +3445,7 @@ impl AppState {
         } = draft;
         let text = body.trim().to_string();
         if !files.is_empty() {
-            if self.is_detached() {
-                self.return_to_newest(cx);
-            }
+            self.leave_window(cx);
             return self.send_files(text, addressed, files, cx);
         }
         if text.is_empty() {
@@ -3404,11 +3454,9 @@ impl AppState {
         let Some(channel) = self.selected else {
             bail!("no channel is selected");
         };
-        if self.is_detached() {
-            self.return_to_newest(cx);
-        }
+        self.leave_window(cx);
         let client_message_id = ClientMessageId::random();
-        let reply_to = self.replying.take();
+        let reply_to = self.replying.take().map(|quoted| quoted.id);
         self.next_local -= 1;
         let local = MessageId(self.next_local);
         self.messages.push(Message {
@@ -3447,6 +3495,18 @@ impl AppState {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn offer(&mut self, answer: MessageId, option: &str) {
+        for message in &mut self.messages {
+            if message.id == answer {
+                message.suggestions = Some(tuclaw_core::model::Suggestions {
+                    options: vec![option.to_string()],
+                    choice: Choice::Open,
+                });
+            }
+        }
+    }
+
     pub fn choose_reply(&mut self, answer: MessageId, option: String, cx: &mut Context<Self>) {
         if self.selected.is_none() {
             return;
@@ -3467,9 +3527,7 @@ impl AppState {
         if !offered {
             return;
         }
-        if self.is_detached() {
-            self.return_to_newest(cx);
-        }
+        self.leave_window(cx);
         let client_message_id = ClientMessageId::random();
         self.next_local -= 1;
         let local = MessageId(self.next_local);
@@ -3674,14 +3732,7 @@ impl AppState {
     }
 
     pub fn replying(&self) -> Option<&Message> {
-        let replying = self.replying?;
-        let mut found = None;
-        for message in &self.messages {
-            if message.id == replying {
-                found = Some(message);
-            }
-        }
-        found
+        self.replying.as_ref()
     }
 
     pub fn start_reply(&mut self, message: MessageId, cx: &mut Context<Self>) {
@@ -3689,7 +3740,16 @@ impl AppState {
         if raw <= 0 {
             return;
         }
-        self.replying = Some(message);
+        let mut quoted = None;
+        for candidate in &self.messages {
+            if candidate.id == message {
+                quoted = Some(candidate.clone());
+            }
+        }
+        if quoted.is_none() {
+            return;
+        }
+        self.replying = quoted;
         cx.emit(StateEvent::ReplyStarted);
         cx.notify();
     }
@@ -3776,13 +3836,14 @@ impl AppState {
             return;
         };
         self.history = History::Loading;
+        let window = self.window;
         let request =
             self.client
                 .messages_before(link::surface_id(channel), v3::MessageId(oldest), PAGE);
         cx.spawn(async move |this, cx| {
             let page = request.await;
             this.update(cx, |state, cx| {
-                if state.oldest_loaded() == Some(v3::MessageId(oldest)) {
+                if state.window == window {
                     state.older_loaded(channel, page, cx);
                 }
             })
@@ -3840,11 +3901,30 @@ impl AppState {
     }
 
     fn load_page(&self, channel: ChannelId, cx: &mut Context<Self>) {
+        let window = self.window;
         let request = self.client.messages(link::surface_id(channel), PAGE);
         cx.spawn(async move |this, cx| {
             let page = request.await;
-            this.update(cx, |state, cx| state.page_loaded(channel, page, cx))
-                .ok();
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.page_loaded(channel, page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn retry_page(&self, channel: ChannelId, cx: &mut Context<Self>) {
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAGE_RETRY).await;
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.load_page(channel, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -3862,10 +3942,16 @@ impl AppState {
             Ok(page) => page,
             Err(error) => {
                 self.link = Link::Failed(error.to_string());
+                if self.history == History::Unknown {
+                    self.retry_page(channel, cx);
+                }
                 cx.notify();
                 return;
             }
         };
+        if self.control.is_some() {
+            self.link = Link::Live;
+        }
         let mut messages = Vec::new();
         for message in &page.messages {
             messages.push(link::message(message));
@@ -3921,11 +4007,12 @@ impl AppState {
             None => self.channels.first().map(|channel| channel.id),
         };
         if let Some(selected) = selected {
-            if self.selected != Some(selected) {
-                self.divider = self.divider_for(selected);
+            if self.selected == Some(selected) {
+                self.send_focus();
+            } else {
+                self.target = None;
+                self.enter(selected);
             }
-            self.selected = Some(selected);
-            self.send_focus();
             if !self.is_detached() {
                 self.load_page(selected, cx);
             }
@@ -4168,6 +4255,9 @@ impl AppState {
     pub fn badge_count(&self) -> usize {
         let mut count = 0;
         for channel in &self.channels {
+            if self.archived(channel.id).is_some() {
+                continue;
+            }
             let number = if channel.muted {
                 channel.replies
             } else {
@@ -4186,6 +4276,9 @@ impl AppState {
             return;
         };
         let channel = link::channel_id(message.surface_id);
+        if self.archived(channel).is_some() {
+            return;
+        }
         let mut found = None;
         for candidate in &self.channels {
             if candidate.id == channel {
