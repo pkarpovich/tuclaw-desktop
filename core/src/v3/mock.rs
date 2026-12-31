@@ -30,8 +30,9 @@ use super::dto::{
     ContextUsage, FilePart, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message,
     MessageId, MessageKind, MessagesPage, Mirror, Outcome, Pin, Placement, Post, Posted,
     ReadAnswer, ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary,
-    Schedule, ScheduleKind, Seq, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind,
-    SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
+    Schedule, ScheduleKind, SearchPage, SearchResult, Seq, SnippetPart, StepRow, SuggestedReplies,
+    Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId,
+    Usage, Wiring, WiringChange,
 };
 use super::frames::{
     AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, InputClaimed,
@@ -1415,6 +1416,7 @@ impl World {
         let segments = segments(route);
         match segments.as_slice() {
             ["surfaces"] => to_json(&self.surfaces_view()),
+            ["search"] => self.search(query),
             ["groups"] => to_json(&self.groups_view()),
             ["agents"] => to_json(&self.agents_view()),
             ["me"] => to_json(&self.me_view()),
@@ -2875,9 +2877,81 @@ impl World {
         agents
     }
 
+    fn search(&self, query: &str) -> Result<Value, ApiError> {
+        let url = reqwest::Url::parse(&format!("http://mock/search?{query}"))
+            .map_err(|error| ApiError::Invalid(error.to_string()))?;
+        let mut roots = Vec::new();
+        let mut before = i64::MAX;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "q" => {
+                    for word in value.split(|letter: char| !letter.is_alphanumeric()) {
+                        if !word.is_empty() {
+                            roots.push(word_root(word));
+                        }
+                    }
+                }
+                "before" => {
+                    before = value
+                        .parse::<i64>()
+                        .map_err(|error| ApiError::Invalid(error.to_string()))?
+                }
+                other => return Err(ApiError::Invalid(format!("unknown parameter {other}"))),
+            }
+        }
+        if roots.is_empty() {
+            return Err(ApiError::Invalid("q must have 1 to 200 characters".into()));
+        }
+        let mut found = Vec::new();
+        let mut surfaces = HashSet::new();
+        let mut newest_first = self.messages.clone();
+        newest_first.sort_by_key(|message| std::cmp::Reverse(message.id));
+        for message in &newest_first {
+            let text = spoken(message);
+            let mut everything = true;
+            for root in &roots {
+                let mut has = false;
+                for word in text.split(|letter: char| !letter.is_alphanumeric()) {
+                    if word.to_lowercase().starts_with(root) {
+                        has = true;
+                    }
+                }
+                if !has {
+                    everything = false;
+                }
+            }
+            if everything {
+                surfaces.insert(message.surface_id);
+                found.push(message);
+            }
+        }
+        let total = found.len() as u32;
+        found.retain(|message| message.id.0 < before);
+        let has_more = found.len() > SEARCH_PAGE;
+        found.truncate(SEARCH_PAGE);
+        let mut results = Vec::new();
+        for message in found {
+            results.push(SearchResult {
+                message_id: message.id,
+                surface_id: message.surface_id,
+                author: message.author,
+                created_at: message.created_at,
+                snippet: snippet(spoken(message), &roots),
+            });
+        }
+        to_json(&SearchPage {
+            results,
+            has_more,
+            total,
+            surface_count: surfaces.len() as u32,
+        })
+    }
+
     fn page(&self, surface: SurfaceId, query: &str) -> Result<Value, ApiError> {
         let mut limit = 50;
         let mut before = None;
+        let mut around = None;
+        let mut after = None;
         for pair in query.split('&') {
             let Some((key, value)) = pair.split_once('=') else {
                 continue;
@@ -2891,6 +2965,20 @@ impl World {
                 }
                 "before" => {
                     before = Some(
+                        value
+                            .parse::<i64>()
+                            .map_err(|error| ApiError::Invalid(error.to_string()))?,
+                    )
+                }
+                "around" => {
+                    around = Some(
+                        value
+                            .parse::<i64>()
+                            .map_err(|error| ApiError::Invalid(error.to_string()))?,
+                    )
+                }
+                "after" => {
+                    after = Some(
                         value
                             .parse::<i64>()
                             .map_err(|error| ApiError::Invalid(error.to_string()))?,
@@ -2916,13 +3004,30 @@ impl World {
             message.suggested_replies = self.replies_now(&message);
             matching.push(message);
         }
-        let has_more = matching.len() > limit;
-        let start = matching.len().saturating_sub(limit);
-        let messages = matching.split_off(start);
+        let mut end = matching.len();
+        let mut start = end.saturating_sub(limit);
+        if let Some(anchor) = around.or(after) {
+            let Some(position) = matching.iter().position(|message| message.id.0 == anchor) else {
+                return Err(ApiError::NotFound);
+            };
+            start = match around {
+                Some(_) => position.saturating_sub(limit / 2),
+                None => position + 1,
+            };
+            end = match around {
+                Some(_) => (position + limit.div_ceil(2)).min(matching.len()),
+                None => (start + limit).min(matching.len()),
+            };
+        }
+        let has_more = start > 0;
+        let newer = end < matching.len();
+        let has_newer = around.or(after).map(|_| newer);
+        let messages = matching[start..end].to_vec();
         let from = messages.first().map(|message| message.created_at);
-        let until = match before {
-            Some(_) => messages.last().map(|message| message.created_at),
-            None => None,
+        let until = if before.is_some() || newer {
+            messages.last().map(|message| message.created_at)
+        } else {
+            None
         };
         let mut automations = Vec::new();
         for (on, mark) in &self.fires {
@@ -2940,9 +3045,9 @@ impl World {
             }
             automations.push(mark.clone());
         }
-        let chains = match before {
-            Some(_) => None,
-            None => {
+        let chains = match before.is_some() || newer {
+            true => None,
+            false => {
                 let mut open = Vec::new();
                 for chain in &self.chains {
                     if chain.surface_id == surface {
@@ -2956,6 +3061,7 @@ impl World {
             messages,
             has_more,
             automations,
+            has_newer,
             chains,
         })
     }
@@ -3424,6 +3530,52 @@ fn segments(path: &str) -> Vec<&str> {
         segments.push(segment);
     }
     segments
+}
+
+const SEARCH_PAGE: usize = 50;
+
+fn word_root(word: &str) -> String {
+    let word = word.to_lowercase();
+    let length = word.chars().count();
+    let kept = if length > 5 { length - 2 } else { length };
+    word.chars().take(kept).collect()
+}
+
+fn spoken(message: &Message) -> &str {
+    if !message.text.starts_with("[Voice message") {
+        return &message.text;
+    }
+    match message.text.split_once(']') {
+        Some((_header, transcript)) => transcript.trim_start(),
+        None => &message.text,
+    }
+}
+
+fn snippet(text: &str, roots: &[String]) -> Vec<SnippetPart> {
+    let mut parts: Vec<SnippetPart> = Vec::new();
+    for piece in text.split_inclusive(|letter: char| !letter.is_alphanumeric()) {
+        let word = piece.trim_end_matches(|letter: char| !letter.is_alphanumeric());
+        let rest = &piece[word.len()..];
+        let mut hit = false;
+        for root in roots {
+            if word.to_lowercase().starts_with(root) {
+                hit = true;
+            }
+        }
+        for (text, hit) in [(word, hit), (rest, false)] {
+            if text.is_empty() {
+                continue;
+            }
+            match parts.last_mut() {
+                Some(last) if last.hit == hit => last.text.push_str(text),
+                _ => parts.push(SnippetPart {
+                    text: text.to_string(),
+                    hit,
+                }),
+            }
+        }
+    }
+    parts
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<Value, ApiError> {

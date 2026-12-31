@@ -720,3 +720,31 @@ Agreed 2026-12-29 with the desktop. After a message addresses a mention agent, t
 Fixtures: `surfaces.json`, `surface_created.json` and `frames/surface_updated.json` gain `"pin"`, set on the General surface.
 
 Additive for a client that ignores the field.
+
+## v3.29 additions: search and message windows
+
+Agreed 2026-12-31 with the desktop and the iPhone app.
+
+**`GET /search?q=<text>&limit=<n>&before=<message id>`** finds messages of every surface, archived ones included, newest first.
+
+- A message is found when it has every word of `q`, in any order and in any form of the word, in Russian and in English. Very common words are ignored unless `q` has nothing else. When the last word finds nothing, it is taken as the beginning of a word.
+- An agent's thoughts and the header of a voice transcript are not searched.
+- `q` has 1 to 200 characters. `limit` is 50 by default and 100 at most. `before` gives the next page: the smallest `message_id` of the last one. A bad value is `400`.
+- `total` and `surface_count` cover the whole result, not the page.
+- `snippet` is plain text cut around the first found word and split into parts; the client marks the parts with `hit`. The parts joined are the snippet. A word that stands only in the message's markup, such as a link's address, gives no `hit`.
+
+```json
+{"results": [{"message_id": 9192, "surface_id": 1, "author": {"kind": "agent", "agent_id": 1}, "created_at": "2026-10-03T15:26:13Z",
+  "snippet": [{"text": "Лисички", "hit": true}, {"text": " со сливками", "hit": false}]}],
+ "has_more": true, "total": 14, "surface_count": 3}
+```
+
+**`GET /surfaces/{id}/messages`** takes `around=<message id>` and `after=<message id>`, so a client can open a channel at an old message.
+
+- `around` answers the message with about `limit`/2 older and `limit`/2 newer ones. `after` answers the page just newer than the message. Both are oldest first.
+- Both add `has_newer`: newer messages exist past the page. `has_more` still means older ones. Other pages have no `has_newer`.
+- `chains` is present when the page reaches the newest message. `automations` covers the page's time.
+- `before`, `around` and `after` exclude each other (`400`). A message that is not on the surface is `404`.
+- A client that shows a window with `has_newer` does not add live messages to it. It adds them once `after` has reached the newest message.
+
+Fixture: `search.json`.

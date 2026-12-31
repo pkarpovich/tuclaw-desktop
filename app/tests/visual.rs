@@ -140,6 +140,23 @@ impl Stage {
         Ok(())
     }
 
+    fn type_text(&mut self, window: AnyWindowHandle, text: &str) -> Result<(), String> {
+        for letter in text.chars() {
+            let key = gpui::Keystroke {
+                key: letter.to_string(),
+                key_char: Some(letter.to_string()),
+                ..Default::default()
+            };
+            self.cx
+                .update_window(window, |_, window, cx| {
+                    window.dispatch_keystroke(key, cx);
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        self.settle();
+        Ok(())
+    }
+
     fn wait(&mut self, duration: Duration) {
         self.cx.advance_clock(duration);
         self.settle();
@@ -626,7 +643,52 @@ fn pinned_agent() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     ])
 }
 
-const SCENES: [(&str, Scene); 16] = [
+fn search() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    let quiet = stage.channel("Magnet Feed");
+    let ChannelId(quiet) = quiet;
+    let general = SurfaceId(1);
+    let media = SurfaceId(quiet as _);
+    stage.mock.agent_posts(
+        media,
+        AgentId(2),
+        "Chanterelle recipe for tonight: creamy pasta.\n\n1. Fry 300 g of mushrooms for 6 minutes.\n2. Add 200 ml of cream and thyme.\n3. Stir in the pasta after 4 minutes.",
+    );
+    stage.deliver();
+    for index in 1..=80 {
+        stage
+            .mock
+            .agent_posts(media, AgentId(2), &format!("Release {index} is out."));
+    }
+    stage.mock.agent_posts(
+        general,
+        AgentId(1),
+        "Shopping list for Saturday: the recipes need 400 g of chanterelles, cream and thyme, so be at the market before 11:00.",
+    );
+    stage.deliver();
+    stage.select("General");
+    let window = stage.open();
+    stage.click(window, 1199., 24.)?;
+    stage.type_text(window, "recipe chanterelles")?;
+    stage.wait(Duration::from_millis(250));
+    let results = stage.shot(window);
+    stage.click(window, 460., 170.)?;
+    stage.shot(window);
+    stage.wait(Duration::from_millis(50));
+    let opened = stage.shot(window);
+    let mut detached = false;
+    let state = stage.state.clone();
+    stage
+        .cx
+        .update(|cx| detached = state.read(cx).is_detached());
+    if !detached {
+        return Err("the second result did not open at an old message".to_string());
+    }
+    Ok(vec![("search-results", results), ("search-opened", opened)])
+}
+
+const SCENES: [(&str, Scene); 17] = [
+    ("search", search),
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),
     ("automations", automations),

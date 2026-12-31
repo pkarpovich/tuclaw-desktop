@@ -32,9 +32,11 @@ pub mod rail;
 pub mod recorder;
 pub mod rich;
 pub mod runlog;
+pub mod search;
 pub mod settings_panel;
 pub mod shell;
 pub mod sidebar;
+pub mod stamp;
 pub mod state;
 #[cfg(test)]
 mod testing;
@@ -50,6 +52,7 @@ use gpui_kit::base::Root;
 use failure::Startup;
 use link::Config;
 use shell::Shell;
+use stamp::Stamp;
 
 pub fn run() {
     let startup = failure::start(Config::from_env());
@@ -61,6 +64,7 @@ pub fn run() {
             composer::bind_keys(cx);
             feed::bind_keys(cx);
             viewer::bind_keys(cx);
+            shell::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -77,7 +81,9 @@ pub fn run() {
                     state.update(cx, |state, cx| state.start(cx));
                     notify::attach(&state, notify::system(), cx);
                     let opening = cx.open_window(options, |window, cx| {
-                        let shell = cx.new(|cx| Shell::new(state, window, cx));
+                        let shell = cx.new(|cx| {
+                            Shell::new(state, window, cx).with_stamp(Stamp::of_preview())
+                        });
                         cx.new(|cx| Root::new(shell, window, cx))
                     });
                     show(opening, cx);

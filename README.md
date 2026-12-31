@@ -12,7 +12,7 @@ background. Nothing on screen is a system control.
 
 Enter sends; Shift+Enter breaks the line. Clicking the composer focuses it, and it grows with its
 text — there is no selection, no mouse caret placement and no height cap. Several controls are drawn
-and inert on purpose: the search field and its `⌘K` hint, the sidebar toggle, the back and forward
+and inert on purpose: the sidebar toggle, the back and forward
 arrows, the feed header's two trailing chips, and the composer's icon row and `Talk` chip. Times are
 shown in UTC, not in the local zone.
 
@@ -62,7 +62,7 @@ seconds.
 
 ## The app bundle
 
-`mise run bundle` (`script/bundle-mac.fish`) builds the release binary and assembles `target/release/bundle/Tuclaw Preview.app` by hand, without `cargo-bundle`: `app/resources/Info.plist` with the version from `Cargo.toml`, the commit count as the build number and the short commit as `TuclawCommit`; the icon compiled by `xcrun actool` from the Icon Composer source `app/resources/AppIcon.icon` (taken from the tuclaw-app iOS project) into `AppIcon.icns` plus `Assets.car`; an ad-hoc `codesign` with the microphone entitlement. The local bundle is the preview: `Tuclaw Preview` with the bundle identifier `dev.pkarpovich.tuclaw.preview`, so it runs beside the released `Tuclaw` (`dev.pkarpovich.tuclaw`, installed with `brew install --cask pkarpovich/apps/tuclaw`) and neither quits, overwrites nor shares a microphone grant with the other. `script/bundle-mac.fish --sign <identity>` builds the release bundle instead: `Tuclaw.app`, Developer ID with the hardened runtime, which is what the release workflow runs. The minimum macOS is 14.0. `mise run preview` opens the fresh bundle after quitting a running preview; `mise run install` copies it to `/Applications`.
+`mise run bundle` (`script/bundle-mac.fish`) builds the release binary and assembles `target/release/bundle/Tuclaw Preview.app` by hand, without `cargo-bundle`: `app/resources/Info.plist` with the version from `Cargo.toml`, the commit count as the build number and the short commit as `TuclawCommit` and the build time as `TuclawBuilt`; the icon compiled by `xcrun actool` from the Icon Composer source `app/resources/AppIcon.icon` (taken from the tuclaw-app iOS project) into `AppIcon.icns` plus `Assets.car`; an ad-hoc `codesign` with the microphone entitlement. The local bundle is the preview: `Tuclaw Preview` with the bundle identifier `dev.pkarpovich.tuclaw.preview`, so it runs beside the released `Tuclaw` (`dev.pkarpovich.tuclaw`, installed with `brew install --cask pkarpovich/apps/tuclaw`) and neither quits, overwrites nor shares a microphone grant with the other. Only the preview names its build in the title bar, as `9724fdb · 00:03`, with the date when it is not from today. `script/bundle-mac.fish --sign <identity>` builds the release bundle instead: `Tuclaw.app`, Developer ID with the hardened runtime, which is what the release workflow runs. The minimum macOS is 14.0. `mise run preview` opens the fresh bundle after quitting a running preview; `mise run install` copies it to `/Applications`.
 
 A `v*` tag matching the workspace version runs `.github/workflows/release.yml`: the checks, the signed bundle, notarization and stapling, the zip on the GitHub release, and the `tuclaw` cask written to `pkarpovich/homebrew-apps`. Pull requests run `.github/workflows/ci.yml`. The same commands are Zed tasks in `.zed/tasks.json` (`task: spawn`, prefix `tuclaw:`).
 

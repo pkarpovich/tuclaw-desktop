@@ -749,6 +749,7 @@ mod tests {
                 | StateEvent::Alert(_)
                 | StateEvent::ReplyStarted
                 | StateEvent::ChainsChanged
+                | StateEvent::WindowOpened
                 | StateEvent::FilesFailed(_) => {}
             })
         });

@@ -34,9 +34,11 @@ use crate::plain;
 use crate::rail::{self, Kind, Mark, Shown as DayShown};
 use crate::runlog::{self, Disclosure, OnDisclose};
 use crate::settings_panel::face_of;
-use crate::state::{AppState, History, StateEvent};
+use crate::state::{Ahead, AppState, History, Landing, StateEvent};
 
 const PREFETCH: usize = 3;
+const CONTEXT: Pixels = px(120.);
+const LAYOUT_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
 const QUIET_GAP: time::Duration = time::Duration::hours(1);
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 const CHAIN_TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -71,6 +73,7 @@ pub struct Feed {
     painted: Painted,
     shown: Option<ChannelId>,
     opening: Opening,
+    _settle: Option<Task<()>>,
     hover_day: Option<Date>,
     over_column: bool,
     over_panel: bool,
@@ -153,7 +156,9 @@ impl Feed {
                         feed.open(cx);
                     }
                     feed.refresh_placeholder(window, cx);
-                    feed.focus = Focus::Requested;
+                    if !feed.state.read(cx).is_searching() {
+                        feed.focus = Focus::Requested;
+                    }
                     cx.notify();
                 }
                 StateEvent::MessagesLoaded => {
@@ -161,7 +166,7 @@ impl Feed {
                         Opening::Awaiting => {
                             feed.rebuild(cx);
                             feed.opening = Opening::Opened;
-                            feed.open_at_unread(cx);
+                            feed.land(cx);
                         }
                         Opening::Opened => feed.resync(cx),
                     }
@@ -205,7 +210,17 @@ impl Feed {
                     window.focus(&focus, cx);
                 }
                 StateEvent::PictureOpened => {}
-                StateEvent::Reveal(message) => feed.reveal(*message),
+                StateEvent::Reveal(message) => {
+                    if feed.state.read(cx).target() == Some(*message) {
+                        feed.land(cx);
+                    } else {
+                        feed.reveal(*message);
+                    }
+                }
+                StateEvent::WindowOpened => {
+                    feed.open(cx);
+                    feed.refresh_placeholder(window, cx);
+                }
                 StateEvent::PicturesLoaded => {
                     feed.list.remeasure();
                     cx.notify();
@@ -238,6 +253,9 @@ impl Feed {
             scrolled
                 .update(cx, |feed, cx| feed.scrolled(following, cx))
                 .ok();
+            if near_bottom(event) {
+                pager.update(cx, |state, cx| state.load_newer(cx)).ok();
+            }
             if !near_top(event) {
                 return;
             }
@@ -306,6 +324,7 @@ impl Feed {
             painted: Rc::new(RefCell::new(HashMap::new())),
             shown,
             opening: Opening::Opened,
+            _settle: None,
             hover_day: None,
             over_column: false,
             over_panel: false,
@@ -317,6 +336,9 @@ impl Feed {
     }
 
     fn fill_window(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).is_detached() {
+            return;
+        }
         let start = local::now() - rail::SPAN;
         let state = self.state.read(cx);
         let mut oldest = None;
@@ -665,15 +687,55 @@ impl Feed {
         layers
     }
 
-    fn reveal(&mut self, target: MessageId) {
+    fn position(&self, target: MessageId) -> Option<usize> {
         for (index, item) in self.items.iter().enumerate() {
-            let Item::Message(message, _trigger) = item else {
-                continue;
-            };
-            if message.id == target {
-                self.list.scroll_to_reveal_item(index);
-                return;
+            if let Item::Message(message, _trigger) = item
+                && message.id == target
+            {
+                return Some(index);
             }
+        }
+        None
+    }
+
+    fn land(&mut self, cx: &mut Context<Self>) {
+        let target = self.state.read(cx).target();
+        let found = target.and_then(|target| Some((target, self.position(target)?)));
+        match found {
+            Some((target, index)) => {
+                self.jump_to(index, cx);
+                self._settle = Some(cx.spawn(async move |feed, cx| {
+                    cx.background_executor().timer(LAYOUT_PAUSE).await;
+                    feed.update(cx, |feed, cx| {
+                        feed.show_context(target);
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
+            None => match self.state.read(cx).landing() {
+                Landing::Unread => self.open_at_unread(cx),
+                Landing::End => self.list.scroll_to_end(),
+            },
+        }
+    }
+
+    fn show_context(&mut self, target: MessageId) {
+        let bounds = self
+            .position(target)
+            .and_then(|index| self.list.bounds_for_item(index));
+        let Some(bounds) = bounds else {
+            return;
+        };
+        let above = bounds.top() - self.list.viewport_bounds().top();
+        if above < CONTEXT {
+            self.list.scroll_by(above - CONTEXT);
+        }
+    }
+
+    fn reveal(&mut self, target: MessageId) {
+        if let Some(index) = self.position(target) {
+            self.list.scroll_to_reveal_item(index);
         }
     }
 
@@ -718,7 +780,11 @@ impl Feed {
     }
 
     fn watch(&mut self, cx: &mut Context<Self>) {
-        if !self.state.read(cx).following() && self.end_in_view() {
+        if self.state.read(cx).is_detached() {
+            if self.end_in_view() {
+                self.state.update(cx, |state, cx| state.load_newer(cx));
+            }
+        } else if !self.state.read(cx).following() && self.end_in_view() {
             self.list.set_follow_mode(FollowMode::Tail);
             self.scrolled(true, cx);
         }
@@ -755,6 +821,9 @@ impl Feed {
         if state.following() {
             return None;
         }
+        if state.is_detached() {
+            return Some(self.pill_button("Jump to newest".to_string(), theme::text_primary()));
+        }
         let mut reply: Option<&Message> = None;
         let mut posts = 0;
         for item in self.items.iter() {
@@ -790,34 +859,36 @@ impl Feed {
             None if posts > 1 => (format!("{posts} new posts"), theme::text_muted()),
             None => return None,
         };
+        Some(self.pill_button(text, tone))
+    }
+
+    fn pill_button(&self, text: String, tone: gpui::Hsla) -> impl IntoElement + use<> {
         let list = self.list.clone();
         let reader = self.state.clone();
-        Some(
-            div()
-                .absolute()
-                .bottom(px(12.))
-                .left(px(0.))
-                .right(px(0.))
-                .flex()
-                .justify_center()
-                .child(
-                    crate::control::button("feed-new-pill")
-                        .gap(px(6.))
-                        .px(px(12.))
-                        .h(px(28.))
-                        .rounded_full()
-                        .bg(tone)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::window())
-                        .on_click(move |_event, _window, cx| {
-                            list.scroll_to_end();
-                            reader.update(cx, |state, cx| state.read_to_end(cx));
-                        })
-                        .child(SharedString::from(text))
-                        .child(icon(Glyph::Down, px(12.), theme::window())),
-                ),
-        )
+        div()
+            .absolute()
+            .bottom(px(12.))
+            .left(px(0.))
+            .right(px(0.))
+            .flex()
+            .justify_center()
+            .child(
+                crate::control::button("feed-new-pill")
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .h(px(28.))
+                    .rounded_full()
+                    .bg(tone)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::window())
+                    .on_click(move |_event, _window, cx| {
+                        list.scroll_to_end();
+                        reader.update(cx, |state, cx| state.read_to_end(cx));
+                    })
+                    .child(SharedString::from(text))
+                    .child(icon(Glyph::Down, px(12.), theme::window())),
+            )
     }
 
     fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -838,6 +909,13 @@ impl Feed {
     fn open(&mut self, cx: &mut Context<Self>) {
         self.shown = self.state.read(cx).selected();
         self.opening = Opening::Awaiting;
+        self._settle = None;
+        self.list
+            .set_follow_mode(if self.state.read(cx).is_detached() {
+                FollowMode::Normal
+            } else {
+                FollowMode::Tail
+            });
         self.rebuild(cx);
     }
 
@@ -1007,31 +1085,35 @@ impl Feed {
                     let painted = painted.clone();
                     let ended = ended.clone();
                     let viewport = viewport.clone();
-                    div()
-                        .relative()
-                        .child(message_row(
-                            message,
-                            &state.people(),
-                            look,
-                            &actions,
-                            state.pictures(),
-                        ))
-                        .child(
-                            canvas(
-                                |_bounds, _window, _cx| {},
-                                move |bounds, _state, _window, _cx| {
-                                    painted.borrow_mut().insert(id, bounds);
-                                    if end_on_screen(bounds, viewport.viewport_bounds()) {
-                                        ended.borrow_mut().insert(id);
-                                    }
-                                },
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
+                    let mut row = div().relative();
+                    if state.target() == Some(id) {
+                        row = row
+                            .debug_selector(|| "feed-target".to_string())
+                            .bg(theme::accent_wash());
+                    }
+                    row.child(message_row(
+                        message,
+                        &state.people(),
+                        look,
+                        &actions,
+                        state.pictures(),
+                    ))
+                    .child(
+                        canvas(
+                            |_bounds, _window, _cx| {},
+                            move |bounds, _state, _window, _cx| {
+                                painted.borrow_mut().insert(id, bounds);
+                                if end_on_screen(bounds, viewport.viewport_bounds()) {
+                                    ended.borrow_mut().insert(id);
+                                }
+                            },
                         )
-                        .into_any_element()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .into_any_element()
                 }
                 Item::Run(run) => {
                     let state = state.read(cx);
@@ -1060,6 +1142,7 @@ impl Render for Feed {
             self.dropping = None;
         }
         match self.focus {
+            Focus::Requested if self.state.read(cx).is_searching() => self.focus = Focus::Taken,
             Focus::Requested => {
                 let focus = self.composer.read(cx).focus_handle(cx);
                 focus.focus(window, cx);
@@ -1213,10 +1296,18 @@ fn items(state: &AppState, now: OffsetDateTime) -> Vec<Item> {
     let today = local::local(now).date();
     let mut triggers: HashMap<MessageId, FireRow> = HashMap::new();
     let mut entries = Vec::new();
+    let until = match state.ahead() {
+        Ahead::Newest => None,
+        Ahead::More => Some(newest_loaded(state)),
+        Ahead::Loading => Some(newest_loaded(state)),
+    };
     for mark in state.fires() {
         let Some(at) = mark.at else {
             continue;
         };
+        if until.is_some_and(|until| Some(at) > until) {
+            continue;
+        }
         let row = FireRow::new(mark, at, state.tasks());
         let answer = match mark.outcome {
             v3::Outcome::Ran => mark.message_id.map(|v3::MessageId(id)| MessageId(id)),
@@ -1247,6 +1338,9 @@ fn items(state: &AppState, now: OffsetDateTime) -> Vec<Item> {
     }
     let mut live = Vec::new();
     for run in state.live_runs() {
+        if until.is_some() {
+            break;
+        }
         match (run.state.is_finished(), run.started_at) {
             (true, Some(started)) => {
                 entries.push(Entry::Item(started, Box::new(Item::Run(run_view(run)))));
@@ -1337,6 +1431,9 @@ struct Fresh {
 
 fn fresh_since(state: &AppState) -> Fresh {
     let mut fresh = Fresh::default();
+    if state.is_detached() {
+        return fresh;
+    }
     let Some(cursor) = state.divider() else {
         return fresh;
     };
@@ -1452,6 +1549,14 @@ fn key(item: &Item) -> Key {
         Item::Quiet(quiet) => Key::Quiet(quiet.first.unix_timestamp()),
         Item::Run(run) => Key::Run(run.id.clone()),
     }
+}
+
+fn newest_loaded(state: &AppState) -> Option<OffsetDateTime> {
+    state.messages().last().map(|message| message.sent_at)
+}
+
+fn near_bottom(event: &ListScrollEvent) -> bool {
+    event.is_scrolled && event.visible_range.end + PREFETCH >= event.count
 }
 
 fn near_top(event: &ListScrollEvent) -> bool {

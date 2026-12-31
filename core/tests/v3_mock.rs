@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use futures::channel::mpsc::TryRecvError;
 use futures::executor::block_on;
 use tuclaw_core::v3::{
-    Applied, Client, ClientMessageId, Connection, Frame, InputAccepted, Message, MessageId,
-    MessageKind, MockTransport, Pace, Post, Run, RunId, RunState, Scenario, Seq, StepKind,
-    SurfaceId, TextDelta,
+    AgentId, Applied, Client, ClientMessageId, Connection, Frame, InputAccepted, Message,
+    MessageId, MessageKind, MockTransport, Pace, Post, Run, RunId, RunState, Scenario, Seq,
+    StepKind, SurfaceId, TextDelta,
 };
 
 struct Session {
@@ -525,4 +525,48 @@ fn a2a_keeps_two_runs_live_on_one_surface() {
         assert_eq!(run.state, RunState::Ok);
     }
     assert_eq!(session.answered.len(), 2);
+}
+
+#[test]
+fn search_reads_a_voice_transcript_without_its_header() {
+    let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+    let client = Client::mock(&mock);
+    let header = block_on(client.search("voice", None)).expect("search");
+    assert_eq!(header.total, 0);
+    let spoken = block_on(client.search("сериалов", None)).expect("search");
+    assert_eq!(spoken.total, 1);
+    assert!(!spoken.results[0].snippet[0].text.starts_with('['));
+}
+
+#[test]
+fn search_finds_every_word_and_the_window_around_a_result_has_no_gap() {
+    let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+    let client = Client::mock(&mock);
+    mock.agent_posts(SurfaceId(1), AgentId(1), "Chanterelle recipe & cream");
+    mock.play_all();
+    for index in 0..30 {
+        mock.agent_posts(SurfaceId(1), AgentId(1), &format!("filler {index}"));
+    }
+    mock.play_all();
+    let page = block_on(client.search("recipes & chanterelles", None)).expect("search");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.surface_count, 1);
+    let found = page.results[0].message_id;
+    let older = block_on(client.search("chanterelles", Some(found))).expect("search");
+    assert!(older.results.is_empty());
+
+    let around = block_on(client.messages_around(SurfaceId(1), found, 10)).expect("around");
+    assert_eq!(around.has_newer, Some(true));
+    assert!(around.chains.is_none());
+    let mut ids = Vec::new();
+    for message in &around.messages {
+        ids.push(message.id);
+    }
+    assert!(ids.contains(&found));
+    let last = *ids.last().expect("messages");
+    let after = block_on(client.messages_after(SurfaceId(1), last, 50)).expect("after");
+    assert_eq!(after.has_newer, Some(false));
+    assert!(after.chains.is_some());
+    assert!(after.messages[0].id > last);
+    assert!(block_on(client.messages_around(SurfaceId(1), MessageId(1), 10)).is_err());
 }

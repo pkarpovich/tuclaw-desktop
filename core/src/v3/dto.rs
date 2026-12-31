@@ -950,10 +950,54 @@ pub struct MessagesPage {
     /// The automation fires within the page's time range (the last 30 days only).
     #[serde(default)]
     pub automations: Vec<FireMark>,
-    /// Every open chain of the surface; only the newest page (no `before`) carries it, and it is
-    /// the whole set.
+    /// Whether newer messages exist past the page; only an `around` or `after` page says so.
+    #[serde(default)]
+    pub has_newer: Option<bool>,
+    /// Every open chain of the surface; only a page that reaches the newest message carries it, and
+    /// it is the whole set.
     #[serde(default)]
     pub chains: Option<Vec<Chain>>,
+}
+
+/// One page of a search over every surface, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchPage {
+    /// The found messages, newest first.
+    pub results: Vec<SearchResult>,
+    /// Whether older results exist.
+    #[serde(default)]
+    pub has_more: bool,
+    /// How many messages the whole search found.
+    #[serde(default)]
+    pub total: u32,
+    /// How many surfaces those messages are on.
+    #[serde(default)]
+    pub surface_count: u32,
+}
+
+/// One message a search found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    /// The found message.
+    pub message_id: MessageId,
+    /// The surface it is on, archived ones included.
+    pub surface_id: SurfaceId,
+    /// Who wrote it.
+    pub author: Author,
+    /// When it was written.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Its plain text cut around the first found word; the parts joined are the text.
+    pub snippet: Vec<SnippetPart>,
+}
+
+/// A run of a snippet's text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetPart {
+    /// The text of the part.
+    pub text: String,
+    /// Whether the part is a found word.
+    pub hit: bool,
 }
 
 /// Identifies a chain; it is also the id of the chain's first step.
@@ -1939,6 +1983,19 @@ mod tests {
             Some(json!({"command": "rg -i лисич ~/notes"}))
         );
         assert_eq!(steps[1].status.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn search_results_decode_with_their_marked_words() {
+        let page: SearchPage =
+            serde_json::from_str(include_str!("../../testdata/v3/search.json")).expect("decodes");
+        assert_eq!(page.total, 14);
+        assert_eq!(page.surface_count, 3);
+        assert!(page.has_more);
+        assert_eq!(page.results[0].message_id, MessageId(9192));
+        assert_eq!(page.results[0].snippet[0].text, "Лисички");
+        assert!(page.results[0].snippet[0].hit);
+        assert!(!page.results[1].snippet[1].hit);
     }
 
     #[test]

@@ -10,8 +10,8 @@ use serde_json::Value;
 use super::dto::{
     Agent, AgentId, AgentPatch, AttachmentId, AvatarSet, AvatarUrl, FilePart, Group, GroupId,
     GroupPatch, ImageKind, Me, MePatch, MessageId, MessagesPage, NewGroup, Placement, Post, Posted,
-    ReadAnswer, ReplyPost, RunDetail, RunId, Seq, Surface, SurfaceId, SurfacePatch, Task, TaskId,
-    TaskRun, VoicePost, WiringChange,
+    ReadAnswer, ReplyPost, RunDetail, RunId, SearchPage, Seq, Surface, SurfaceId, SurfacePatch,
+    Task, TaskId, TaskRun, VoicePost, WiringChange,
 };
 use super::http::{ClientToken, HttpTransport};
 use super::mock::MockTransport;
@@ -95,6 +95,51 @@ impl Client {
         let request = self.transport.get(&format!(
             "/surfaces/{surface}/messages?before={before}&limit={limit}"
         ));
+        async move { body(request.await?) }
+    }
+
+    /// Fetches a page around a message: about half of `limit` older and half newer, oldest first.
+    pub fn messages_around(
+        &self,
+        surface: SurfaceId,
+        message: MessageId,
+        limit: u32,
+    ) -> impl Future<Output = Result<MessagesPage, ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let MessageId(message) = message;
+        let request = self.transport.get(&format!(
+            "/surfaces/{surface}/messages?around={message}&limit={limit}"
+        ));
+        async move { body(request.await?) }
+    }
+
+    /// Fetches the page of a surface's messages just newer than `after`, oldest first.
+    pub fn messages_after(
+        &self,
+        surface: SurfaceId,
+        after: MessageId,
+        limit: u32,
+    ) -> impl Future<Output = Result<MessagesPage, ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let MessageId(after) = after;
+        let request = self.transport.get(&format!(
+            "/surfaces/{surface}/messages?after={after}&limit={limit}"
+        ));
+        async move { body(request.await?) }
+    }
+
+    /// Searches the messages of every surface, newest first; `before` continues a search past the
+    /// oldest result known.
+    pub fn search(
+        &self,
+        query: &str,
+        before: Option<MessageId>,
+    ) -> impl Future<Output = Result<SearchPage, ApiError>> + Send + 'static {
+        let mut path = format!("/search?q={}", encoded(query));
+        if let Some(MessageId(before)) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        let request = self.transport.get(&path);
         async move { body(request.await?) }
     }
 
@@ -607,6 +652,18 @@ fn avatar_path(owner: AvatarOwner) -> String {
         AvatarOwner::Agent(AgentId(agent)) => format!("/agents/{agent}/avatar"),
         AvatarOwner::Me => "/me/avatar".into(),
     }
+}
+
+fn encoded(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn body<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {

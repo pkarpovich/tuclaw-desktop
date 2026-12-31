@@ -30,11 +30,14 @@ use crate::pictures::{self, Remote, Shelf, Step, Turn, Viewed, Viewer, ZoomStep}
 use crate::plain;
 use crate::recorder::{NoRecorder, Recorder, Take};
 use crate::runlog::{self, Disclosure, RunLog};
+use crate::search::{Found, Mode, Phase, Search, Shelf as Filed};
 
 const PAGE: u32 = 50;
+const PAGE_RETRY: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(200);
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 const ALERT_LIMIT: usize = 180;
+const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -42,6 +45,19 @@ pub enum View {
     Agents,
     Automations,
     Channels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    Unread,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    Newest,
+    More,
+    Loading,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +116,7 @@ pub enum StateEvent {
     ReplyStarted,
     ChainsChanged,
     FilesFailed(Returned),
+    WindowOpened,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +220,13 @@ pub struct AppState {
     selected: Option<ChannelId>,
     messages: Vec<Message>,
     history: History,
+    ahead: Ahead,
+    landing: Landing,
+    skipped: Option<MessageId>,
+    target: Option<MessageId>,
+    window: u64,
+    visiting: Option<ChannelId>,
+    search: Search,
     runs: BTreeMap<RunId, Run>,
     queued: Vec<Run>,
     early: HashMap<RunId, Vec<TextDelta>>,
@@ -239,7 +263,7 @@ pub struct AppState {
     seen: HashSet<MessageId>,
     following: bool,
     held: Option<ChannelId>,
-    replying: Option<MessageId>,
+    replying: Option<Message>,
     window_active: bool,
     recording: Recording,
     playback: Option<Playback>,
@@ -275,6 +299,13 @@ impl AppState {
             selected: None,
             messages: Vec::new(),
             history: History::Unknown,
+            ahead: Ahead::Newest,
+            landing: Landing::Unread,
+            skipped: None,
+            target: None,
+            window: 0,
+            visiting: None,
+            search: Search::default(),
             runs: BTreeMap::new(),
             queued: Vec::new(),
             early: HashMap::new(),
@@ -364,6 +395,7 @@ impl AppState {
 
     pub fn open_channels(&mut self, cx: &mut Context<Self>) {
         self.view = View::Channels;
+        self.search.mode = Mode::Closed;
         self.channels_error = None;
         cx.notify();
     }
@@ -740,6 +772,19 @@ impl AppState {
             }
             channels.push(channel);
         }
+        if let Some(visiting) = self.visiting {
+            for surface in &self.surfaces {
+                if link::channel_id(surface.id) != visiting || surface.archived_at.is_none() {
+                    continue;
+                }
+                let mut channel = link::channel(surface, &self.groups);
+                channel.group = Some("Archived".to_string());
+                channel.unread = 0;
+                channel.replies = 0;
+                channel.marked = false;
+                channels.push(channel);
+            }
+        }
         self.channels = channels;
         if let Some(selected) = self.selected {
             let mut visible = false;
@@ -816,6 +861,10 @@ impl AppState {
     }
 
     pub fn read_to_end(&mut self, cx: &mut Context<Self>) {
+        if self.is_detached() {
+            self.return_to_newest(cx);
+            return;
+        }
         for message in &self.messages {
             let MessageId(raw) = message.id;
             if raw > 0 {
@@ -836,7 +885,7 @@ impl AppState {
     }
 
     pub fn set_following(&mut self, following: bool) {
-        self.following = following;
+        self.following = following && !self.is_detached();
     }
 
     fn divider_for(&self, channel: ChannelId) -> Option<MessageId> {
@@ -863,6 +912,9 @@ impl AppState {
             .get(&channel)
             .is_some_and(|cursor| id <= *cursor)
         {
+            return;
+        }
+        if self.archived(channel).is_some() {
             return;
         }
         let reply = link::weight(message) == Weight::Reply;
@@ -951,7 +1003,7 @@ impl AppState {
         let Some(channel) = self.selected else {
             return;
         };
-        if self.held == Some(channel) {
+        if self.held == Some(channel) || self.is_detached() {
             return;
         }
         let mut ordered = Vec::new();
@@ -1027,7 +1079,7 @@ impl AppState {
             }
         }
         let mut loaded = None;
-        if self.selected == Some(channel) {
+        if self.selected == Some(channel) && !self.is_detached() {
             for message in &self.messages {
                 let MessageId(raw) = message.id;
                 if raw > 0 {
@@ -1365,6 +1417,7 @@ impl AppState {
             }
         };
         self.recording = Recording::Sending;
+        let window = self.window;
         let request = self.client.post_voice(
             link::surface_id(channel),
             VoicePost {
@@ -1372,14 +1425,20 @@ impl AppState {
                 bytes,
                 addressed_agent_id: None,
                 client_message_id: ClientMessageId::random(),
-                reply_to_message_id: self.replying.take().map(link::v3_message_id),
+                reply_to_message_id: self
+                    .replying
+                    .take()
+                    .map(|quoted| link::v3_message_id(quoted.id)),
             },
         );
         cx.spawn(async move |this, cx| {
             let posted = request.await;
             this.update(cx, |state, cx| {
                 state.recording = match posted {
-                    Ok(_) => Recording::Idle,
+                    Ok(_) => {
+                        state.sent_from(channel, window, cx);
+                        Recording::Idle
+                    }
                     Err(error) => Recording::Failed(voice_failure(&error)),
                 };
                 cx.notify();
@@ -1433,7 +1492,7 @@ impl AppState {
         if files.len() > files::COUNT {
             bail!("a message takes at most {} files", files::COUNT);
         }
-        let reply_to = self.replying.take();
+        let reply_to = self.replying.take().map(|quoted| quoted.id);
         let post = Post {
             text: text.clone(),
             addressed_agent_id: addressed.map(link::v3_agent_id),
@@ -1452,16 +1511,18 @@ impl AppState {
             .client
             .post_files(link::surface_id(channel), &post, parts);
         self.uploading = true;
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             let posted = request.await;
             this.update(cx, |state, cx| {
                 state.uploading = false;
-                if let Err(error) = posted {
-                    cx.emit(StateEvent::FilesFailed(Returned {
+                match posted {
+                    Ok(_) => state.sent_from(channel, window, cx),
+                    Err(error) => cx.emit(StateEvent::FilesFailed(Returned {
                         text,
                         files,
                         reason: failure_reason(&error),
-                    }));
+                    })),
                 }
                 cx.notify();
             })
@@ -2190,6 +2251,7 @@ impl AppState {
 
     pub fn open_task(&mut self, id: v3::TaskId, cx: &mut Context<Self>) {
         self.view = View::Automations;
+        self.search.mode = Mode::Closed;
         self.selected_task = Some(id.clone());
         self.load_task_runs(id, cx);
         cx.notify();
@@ -2970,41 +3032,433 @@ impl AppState {
             return;
         }
         self.view = View::Conversation;
+        self.search.mode = Mode::Closed;
+        if self.selected == Some(channel) && self.is_detached() {
+            self.return_to_newest(cx);
+        }
+        self.target = None;
         if self.held == Some(channel) && self.selected == Some(channel) {
             self.held = None;
             self.read_to_newest(cx);
         }
         if self.selected != Some(channel) {
-            self.held = None;
-            self.replying = None;
-            self.seen.clear();
-            self.arrived.clear();
-            self.following = true;
-            self.divider = self.divider_for(channel);
-            self.selected = Some(channel);
-            self.halt();
-            self.inspector = None;
-            self.fires.clear();
-            if let Some(settings) = &mut self.settings {
-                settings.back = None;
-                match settings.target {
-                    Target::Channel(_) => settings.target = Target::Channel(channel),
-                    Target::Agent(_) => {}
-                    Target::Me => {}
-                }
-            }
-            self.messages.clear();
-            self.history = History::Unknown;
-            self.pending.clear();
-            self.forget_finished_runs();
-            self.send_focus();
+            self.enter(channel);
+            self.visit(self.archived(channel));
             self.load_page(channel, cx);
         }
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
     }
 
+    fn close_channel(&mut self) {
+        self.held = None;
+        self.replying = None;
+        self.seen.clear();
+        self.arrived.clear();
+        self.divider = None;
+        self.selected = None;
+        self.halt();
+        self.inspector = None;
+        self.pending.clear();
+        self.unload();
+    }
+
+    fn enter(&mut self, channel: ChannelId) {
+        self.close_channel();
+        self.divider = self.divider_for(channel);
+        self.selected = Some(channel);
+        if let Some(settings) = &mut self.settings {
+            settings.back = None;
+            match settings.target {
+                Target::Channel(_) => settings.target = Target::Channel(channel),
+                Target::Agent(_) => {}
+                Target::Me => {}
+            }
+        }
+        self.forget_finished_runs();
+        self.send_focus();
+    }
+
+    fn unload(&mut self) {
+        self.window += 1;
+        self.messages.clear();
+        self.fires.clear();
+        self.history = History::Unknown;
+        self.ahead = Ahead::Newest;
+        self.skipped = None;
+        self.following = true;
+        self.landing = Landing::Unread;
+    }
+
+    fn visit(&mut self, archived: Option<ChannelId>) {
+        if self.visiting == archived {
+            return;
+        }
+        self.visiting = archived;
+        self.rebuild_channels();
+    }
+
+    fn archived(&self, channel: ChannelId) -> Option<ChannelId> {
+        for surface in &self.surfaces {
+            if link::channel_id(surface.id) == channel && surface.archived_at.is_some() {
+                return Some(channel);
+            }
+        }
+        None
+    }
+
+    pub fn landing(&self) -> Landing {
+        self.landing
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.ahead != Ahead::Newest
+    }
+
+    pub fn ahead(&self) -> Ahead {
+        self.ahead
+    }
+
+    pub fn target(&self) -> Option<MessageId> {
+        self.target
+    }
+
+    pub fn return_to_newest(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected else {
+            return;
+        };
+        self.target = None;
+        self.unload();
+        self.load_page(channel, cx);
+        cx.emit(StateEvent::WindowOpened);
+        cx.notify();
+    }
+
+    fn leave_window(&mut self, cx: &mut Context<Self>) {
+        if !self.is_detached() {
+            return;
+        }
+        self.return_to_newest(cx);
+        self.landing = Landing::End;
+    }
+
+    fn sent_from(&mut self, channel: ChannelId, window: u64, cx: &mut Context<Self>) {
+        if self.selected == Some(channel) && self.window == window {
+            self.leave_window(cx);
+        }
+    }
+
+    fn open_message(&mut self, found: &Found, cx: &mut Context<Self>) {
+        let mut loaded = false;
+        if self.selected == Some(found.channel) {
+            for message in &self.messages {
+                if message.id == found.message {
+                    loaded = true;
+                }
+            }
+        }
+        self.view = View::Conversation;
+        self.target = Some(found.message);
+        self.search.unopened = None;
+        if loaded {
+            cx.emit(StateEvent::Reveal(found.message));
+            cx.notify();
+            return;
+        }
+        self.visit(match found.shelf {
+            Filed::Archived => Some(found.channel),
+            Filed::Listed => None,
+        });
+        if self.selected == Some(found.channel) {
+            self.unload();
+        } else {
+            self.enter(found.channel);
+        }
+        self.following = false;
+        self.ahead = Ahead::Loading;
+        let window = self.window;
+        let request = self.client.messages_around(
+            link::surface_id(found.channel),
+            link::v3_message_id(found.message),
+            PAGE,
+        );
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.newer_loaded(page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.emit(StateEvent::WindowOpened);
+        cx.notify();
+    }
+
+    pub fn load_newer(&mut self, cx: &mut Context<Self>) {
+        match self.ahead {
+            Ahead::More => {}
+            Ahead::Newest => return,
+            Ahead::Loading => return,
+        }
+        let (Some(channel), Some(last)) = (self.selected, self.messages.last()) else {
+            return;
+        };
+        let last = last.id;
+        let window = self.window;
+        self.ahead = Ahead::Loading;
+        let request =
+            self.client
+                .messages_after(link::surface_id(channel), link::v3_message_id(last), PAGE);
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.newer_loaded(page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn newer_loaded(
+        &mut self,
+        page: Result<v3::MessagesPage, v3::ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                self.ahead = Ahead::More;
+                if self.messages.is_empty() {
+                    self.search.unopened = Some(failure_reason(&error));
+                    self.return_to_newest(cx);
+                }
+                return;
+            }
+        };
+        let opened = self.messages.is_empty();
+        if opened {
+            self.history = if page.has_more {
+                History::More
+            } else {
+                History::Complete
+            };
+        }
+        for message in &page.messages {
+            self.messages.push(link::message(message));
+        }
+        let last = self.messages.last().map(|message| message.id);
+        self.ahead = if page.has_newer == Some(true) || self.skipped > last {
+            Ahead::More
+        } else {
+            Ahead::Newest
+        };
+        self.merge_fires(page.automations);
+        if let (Some(chains), Some(channel)) = (page.chains, self.selected) {
+            self.replace_chains(link::surface_id(channel), chains);
+        }
+        self.fill_waveforms(cx);
+        self.fill_message_pictures(cx);
+        self.fill_files(cx);
+        self.open_failed_logs(cx);
+        cx.emit(if opened {
+            StateEvent::MessagesLoaded
+        } else {
+            StateEvent::OlderLoaded
+        });
+        cx.notify();
+    }
+
+    pub fn search(&self) -> &Search {
+        &self.search
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.mode != Mode::Closed
+    }
+
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.is_searching() {
+            return;
+        }
+        self.search.mode = Mode::Open {
+            view: self.view,
+            channel: self.selected,
+            window: self.window,
+        };
+        cx.notify();
+    }
+
+    pub fn leave_search(&mut self, cx: &mut Context<Self>) {
+        let Mode::Open {
+            view,
+            channel,
+            window,
+        } = self.search.mode
+        else {
+            return;
+        };
+        self.search.mode = Mode::Closed;
+        self.target = None;
+        if self.window != window {
+            match channel {
+                Some(channel) => self.go_back(channel, cx),
+                None => {
+                    self.close_channel();
+                    self.close_settings_of_channel();
+                    self.visit(None);
+                }
+            }
+        }
+        self.view = view;
+        cx.emit(StateEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    fn close_settings_of_channel(&mut self) {
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        match settings.target {
+            Target::Channel(_) => self.settings = None,
+            Target::Agent(_) => {}
+            Target::Me => {}
+        }
+    }
+
+    fn go_back(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        if self.selected != Some(channel) {
+            if let Some(archived) = self.archived(channel) {
+                self.visit(Some(archived));
+            }
+            self.select(channel, cx);
+        }
+        if self.is_detached() {
+            self.return_to_newest(cx);
+        }
+    }
+
+    pub fn stay_in_channel(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = Mode::Closed;
+        self.view = View::Conversation;
+        cx.emit(StateEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    pub fn set_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_string();
+        if self.search.query == query {
+            return;
+        }
+        self.search.query = query.clone();
+        self.search.asked += 1;
+        self.search.chosen = None;
+        self.search.unopened = None;
+        if query.is_empty() {
+            self.search.forget_results();
+            self.search.phase = Phase::Idle;
+            cx.notify();
+            return;
+        }
+        self.search.phase = Phase::Loading;
+        let asked = self.search.asked;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_PAUSE).await;
+            this.update(cx, |state, cx| {
+                if state.search.asked == asked {
+                    state.request_results(None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn search_older(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.search.results.last() else {
+            return;
+        };
+        if !self.search.more || self.search.phase == Phase::Loading {
+            return;
+        }
+        let last = last.message;
+        self.search.phase = Phase::Loading;
+        self.request_results(Some(last), cx);
+        cx.notify();
+    }
+
+    fn request_results(&mut self, before: Option<MessageId>, cx: &mut Context<Self>) {
+        let asked = self.search.asked;
+        let request = self
+            .client
+            .search(&self.search.query, before.map(link::v3_message_id));
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                if state.search.asked != asked {
+                    return;
+                }
+                match page {
+                    Ok(page) => state.results_loaded(before, page),
+                    Err(error) => {
+                        if before.is_none() {
+                            state.search.forget_results();
+                        }
+                        state.search.phase = Phase::Failed(failure_reason(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn results_loaded(&mut self, before: Option<MessageId>, page: v3::SearchPage) {
+        if before.is_none() {
+            self.search.results.clear();
+        }
+        for result in page.results {
+            self.search
+                .results
+                .push(link::found(result, &self.surfaces));
+        }
+        self.search.more = page.has_more;
+        self.search.total = page.total as usize;
+        self.search.channels = page.surface_count as usize;
+        self.search.phase = Phase::Ready;
+    }
+
+    pub fn choose_result(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let mut chosen = None;
+        for found in &self.search.results {
+            if found.message == message {
+                chosen = Some(found.clone());
+            }
+        }
+        let Some(found) = chosen else {
+            return;
+        };
+        self.search.chosen = Some(message);
+        self.open_message(&found, cx);
+    }
+
+    pub fn step_result(&mut self, step: Direction, cx: &mut Context<Self>) {
+        let Some(next) = self.search.next(step) else {
+            if step == Direction::Down {
+                self.search_older(cx);
+            }
+            return;
+        };
+        self.choose_result(next, cx);
+    }
+
     pub fn activate_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
+        self.search.mode = Mode::Closed;
         match segment {
             Segment::Agents => self.view = View::Agents,
             Segment::Channel => self.view = View::Conversation,
@@ -3043,8 +3497,9 @@ impl AppState {
         let Some(channel) = self.selected else {
             bail!("no channel is selected");
         };
+        self.leave_window(cx);
         let client_message_id = ClientMessageId::random();
-        let reply_to = self.replying.take();
+        let reply_to = self.replying.take().map(|quoted| quoted.id);
         self.next_local -= 1;
         let local = MessageId(self.next_local);
         self.messages.push(Message {
@@ -3083,6 +3538,18 @@ impl AppState {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn offer(&mut self, answer: MessageId, option: &str) {
+        for message in &mut self.messages {
+            if message.id == answer {
+                message.suggestions = Some(tuclaw_core::model::Suggestions {
+                    options: vec![option.to_string()],
+                    choice: Choice::Open,
+                });
+            }
+        }
+    }
+
     pub fn choose_reply(&mut self, answer: MessageId, option: String, cx: &mut Context<Self>) {
         if self.selected.is_none() {
             return;
@@ -3103,6 +3570,7 @@ impl AppState {
         if !offered {
             return;
         }
+        self.leave_window(cx);
         let client_message_id = ClientMessageId::random();
         self.next_local -= 1;
         let local = MessageId(self.next_local);
@@ -3307,14 +3775,7 @@ impl AppState {
     }
 
     pub fn replying(&self) -> Option<&Message> {
-        let replying = self.replying?;
-        let mut found = None;
-        for message in &self.messages {
-            if message.id == replying {
-                found = Some(message);
-            }
-        }
-        found
+        self.replying.as_ref()
     }
 
     pub fn start_reply(&mut self, message: MessageId, cx: &mut Context<Self>) {
@@ -3322,7 +3783,16 @@ impl AppState {
         if raw <= 0 {
             return;
         }
-        self.replying = Some(message);
+        let mut quoted = None;
+        for candidate in &self.messages {
+            if candidate.id == message {
+                quoted = Some(candidate.clone());
+            }
+        }
+        if quoted.is_none() {
+            return;
+        }
+        self.replying = quoted;
         cx.emit(StateEvent::ReplyStarted);
         cx.notify();
     }
@@ -3384,6 +3854,17 @@ impl AppState {
         self.history
     }
 
+    fn oldest_loaded(&self) -> Option<v3::MessageId> {
+        let mut oldest = None;
+        for message in &self.messages {
+            let MessageId(raw) = message.id;
+            if raw > 0 {
+                oldest = Some(oldest.map_or(raw, |current: i64| current.min(raw)));
+            }
+        }
+        oldest.map(v3::MessageId)
+    }
+
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
         match self.history {
             History::More => {}
@@ -3394,24 +3875,22 @@ impl AppState {
         let Some(channel) = self.selected else {
             return;
         };
-        let mut oldest = None;
-        for message in &self.messages {
-            let MessageId(raw) = message.id;
-            if raw > 0 {
-                oldest = Some(oldest.map_or(raw, |current: i64| current.min(raw)));
-            }
-        }
-        let Some(oldest) = oldest else {
+        let Some(v3::MessageId(oldest)) = self.oldest_loaded() else {
             return;
         };
         self.history = History::Loading;
+        let window = self.window;
         let request =
             self.client
                 .messages_before(link::surface_id(channel), v3::MessageId(oldest), PAGE);
         cx.spawn(async move |this, cx| {
             let page = request.await;
-            this.update(cx, |state, cx| state.older_loaded(channel, page, cx))
-                .ok();
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.older_loaded(channel, page, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -3465,11 +3944,30 @@ impl AppState {
     }
 
     fn load_page(&self, channel: ChannelId, cx: &mut Context<Self>) {
+        let window = self.window;
         let request = self.client.messages(link::surface_id(channel), PAGE);
         cx.spawn(async move |this, cx| {
             let page = request.await;
-            this.update(cx, |state, cx| state.page_loaded(channel, page, cx))
-                .ok();
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.page_loaded(channel, page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn retry_page(&self, channel: ChannelId, cx: &mut Context<Self>) {
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAGE_RETRY).await;
+            this.update(cx, |state, cx| {
+                if state.window == window {
+                    state.load_page(channel, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -3480,17 +3978,23 @@ impl AppState {
         page: Result<v3::MessagesPage, v3::ApiError>,
         cx: &mut Context<Self>,
     ) {
-        if self.selected != Some(channel) {
+        if self.selected != Some(channel) || self.is_detached() {
             return;
         }
         let page = match page {
             Ok(page) => page,
             Err(error) => {
                 self.link = Link::Failed(error.to_string());
+                if self.history == History::Unknown {
+                    self.retry_page(channel, cx);
+                }
                 cx.notify();
                 return;
             }
         };
+        if self.control.is_some() {
+            self.link = Link::Live;
+        }
         let mut messages = Vec::new();
         for message in &page.messages {
             messages.push(link::message(message));
@@ -3507,6 +4011,14 @@ impl AppState {
             }
         }
         self.messages = messages;
+        if let Some(cursor) = self.cursors.get(&channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 && message.id <= *cursor {
+                    self.seen.insert(message.id);
+                }
+            }
+        }
         self.merge_fires(page.automations);
         if let Some(chains) = page.chains {
             self.replace_chains(link::surface_id(channel), chains);
@@ -3546,12 +4058,15 @@ impl AppState {
             None => self.channels.first().map(|channel| channel.id),
         };
         if let Some(selected) = selected {
-            if self.selected != Some(selected) {
-                self.divider = self.divider_for(selected);
+            if self.selected == Some(selected) {
+                self.send_focus();
+            } else {
+                self.target = None;
+                self.enter(selected);
             }
-            self.selected = Some(selected);
-            self.send_focus();
-            self.load_page(selected, cx);
+            if !self.is_detached() {
+                self.load_page(selected, cx);
+            }
         }
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
@@ -3791,6 +4306,9 @@ impl AppState {
     pub fn badge_count(&self) -> usize {
         let mut count = 0;
         for channel in &self.channels {
+            if self.archived(channel.id).is_some() {
+                continue;
+            }
             let number = if channel.muted {
                 channel.replies
             } else {
@@ -3809,6 +4327,9 @@ impl AppState {
             return;
         };
         let channel = link::channel_id(message.surface_id);
+        if self.archived(channel).is_some() {
+            return;
+        }
         let mut found = None;
         for candidate in &self.channels {
             if candidate.id == channel {
@@ -3861,6 +4382,11 @@ impl AppState {
             self.arrived.insert(link::message_id(message.id));
         }
         self.close_replies(message);
+        if self.is_detached() {
+            self.skipped = self.skipped.max(Some(link::message_id(message.id)));
+            cx.notify();
+            return;
+        }
         let mapped = link::message(message);
         let mut pending = None;
         if let Some(id) = &message.client_message_id {
