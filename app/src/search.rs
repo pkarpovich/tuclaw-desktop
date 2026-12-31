@@ -703,18 +703,109 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn an_old_window_does_not_read_the_channel(cx: &mut TestAppContext) {
+    fn unread_kitchen(cx: &mut TestAppContext) -> (MockTransport, Entity<AppState>) {
         let mut seed = long_world(400);
         let mut second = seed.surfaces[0].clone();
         second.id = SurfaceId(2);
         second.name = "Kitchen".to_string();
+        second.lead_agent_id = None;
         seed.surfaces.push(second);
         let (mock, state) = seeded(cx, seed);
         for index in 0..80 {
             mock.agent_posts(SurfaceId(2), AgentId(1), &format!("fresh {index}"));
         }
         play(&mock, cx);
+        (mock, state)
+    }
+
+    #[gpui::test]
+    fn a_failed_voice_message_leaves_the_old_window_and_the_unread_count(cx: &mut TestAppContext) {
+        let (mock, state) = unread_kitchen(cx);
+        state.update(cx, |state, _cx| {
+            state.set_recorder(Box::new(FakeRecorder::default()));
+        });
+        let cx = searched(cx, &state, "fresh 20");
+        state.update(cx, |state, cx| state.step_result(Direction::Down, cx));
+        cx.run_until_parked();
+        let before = ids(&state, cx);
+        state.update(cx, |state, cx| state.start_recording(cx));
+        mock.fail_next_call();
+        state.update(cx, |state, cx| state.finish_recording(cx));
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(state.read_with(cx, |state, _cx| state.is_detached()));
+        assert_eq!(ids(&state, cx), before);
+        assert_eq!(unread(&state, cx, 2), 80);
+    }
+
+    #[gpui::test]
+    fn refused_files_leave_the_old_window_and_the_unread_count(cx: &mut TestAppContext) {
+        let (mock, state) = unread_kitchen(cx);
+        let cx = searched(cx, &state, "fresh 20");
+        state.update(cx, |state, cx| state.step_result(Direction::Down, cx));
+        cx.run_until_parked();
+        let draft = Draft {
+            body: "with a file".to_string(),
+            addressed: None,
+            files: vec![Picked {
+                name: "notes.txt".to_string(),
+                bytes: b"notes".to_vec(),
+            }],
+        };
+        mock.fail_next_call();
+        state.update(cx, |state, cx| state.send_draft(draft, cx).expect("sends"));
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(state.read_with(cx, |state, _cx| state.is_detached()));
+        assert_eq!(unread(&state, cx, 2), 80);
+    }
+
+    #[gpui::test]
+    fn a_refused_post_from_an_old_window_reads_nothing(cx: &mut TestAppContext) {
+        let (mock, state) = unread_kitchen(cx);
+        let cx = searched(cx, &state, "fresh 20");
+        state.update(cx, |state, cx| state.step_result(Direction::Down, cx));
+        cx.run_until_parked();
+        let draft = Draft {
+            body: "to nobody".to_string(),
+            addressed: None,
+            files: Vec::new(),
+        };
+        state.update(cx, |state, cx| state.send_draft(draft, cx).expect("sends"));
+        cx.run_until_parked();
+        play(&mock, cx);
+        assert!(!state.read_with(cx, |state, _cx| state.is_detached()));
+        assert!(!ids(&state, cx).iter().any(|id| *id < 0));
+        assert_eq!(unread(&state, cx, 2), 80);
+        state.read_with(cx, |state, _cx| {
+            assert!(state.divider().is_some());
+            assert!(state.following());
+        });
+    }
+
+    #[gpui::test]
+    fn escape_goes_back_to_no_channel_when_all_are_archived(cx: &mut TestAppContext) {
+        let mut seed = long_world(400);
+        for surface in &mut seed.surfaces {
+            surface.archived_at = Some(seed.messages[0].created_at);
+        }
+        let (_mock, state) = seeded(cx, seed);
+        let cx = searched(cx, &state, "message 137");
+        assert_eq!(state.read_with(cx, |state, _cx| state.selected()), None);
+        click(cx, "search-result-137");
+        assert!(ids(&state, cx).contains(&137));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        state.read_with(cx, |state, _cx| {
+            assert!(!state.is_searching());
+            assert_eq!(state.selected(), None);
+            assert!(state.messages().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn an_old_window_does_not_read_the_channel(cx: &mut TestAppContext) {
+        let (mock, state) = unread_kitchen(cx);
         let cx = searched(cx, &state, "fresh 20");
         assert_eq!(unread(&state, cx, 2), 80);
         state.update(cx, |state, cx| state.step_result(Direction::Down, cx));

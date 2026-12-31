@@ -34,7 +34,7 @@ use crate::plain;
 use crate::rail::{self, Kind, Mark, Shown as DayShown};
 use crate::runlog::{self, Disclosure, OnDisclose};
 use crate::settings_panel::face_of;
-use crate::state::{Ahead, AppState, History, StateEvent};
+use crate::state::{Ahead, AppState, History, Landing, StateEvent};
 
 const PREFETCH: usize = 3;
 const CONTEXT: Pixels = px(120.);
@@ -713,7 +713,10 @@ impl Feed {
                     .ok();
                 }));
             }
-            None => self.open_at_unread(cx),
+            None => match self.state.read(cx).landing() {
+                Landing::Unread => self.open_at_unread(cx),
+                Landing::End => self.list.scroll_to_end(),
+            },
         }
     }
 

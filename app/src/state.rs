@@ -47,6 +47,12 @@ pub enum View {
     Channels,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    Unread,
+    End,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ahead {
     Newest,
@@ -215,6 +221,7 @@ pub struct AppState {
     messages: Vec<Message>,
     history: History,
     ahead: Ahead,
+    landing: Landing,
     skipped: Option<MessageId>,
     target: Option<MessageId>,
     window: u64,
@@ -293,6 +300,7 @@ impl AppState {
             messages: Vec::new(),
             history: History::Unknown,
             ahead: Ahead::Newest,
+            landing: Landing::Unread,
             skipped: None,
             target: None,
             window: 0,
@@ -1409,9 +1417,7 @@ impl AppState {
             }
         };
         self.recording = Recording::Sending;
-        if self.selected == Some(channel) {
-            self.leave_window(cx);
-        }
+        let window = self.window;
         let request = self.client.post_voice(
             link::surface_id(channel),
             VoicePost {
@@ -1429,7 +1435,10 @@ impl AppState {
             let posted = request.await;
             this.update(cx, |state, cx| {
                 state.recording = match posted {
-                    Ok(_) => Recording::Idle,
+                    Ok(_) => {
+                        state.sent_from(channel, window, cx);
+                        Recording::Idle
+                    }
                     Err(error) => Recording::Failed(voice_failure(&error)),
                 };
                 cx.notify();
@@ -1502,16 +1511,18 @@ impl AppState {
             .client
             .post_files(link::surface_id(channel), &post, parts);
         self.uploading = true;
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             let posted = request.await;
             this.update(cx, |state, cx| {
                 state.uploading = false;
-                if let Err(error) = posted {
-                    cx.emit(StateEvent::FilesFailed(Returned {
+                match posted {
+                    Ok(_) => state.sent_from(channel, window, cx),
+                    Err(error) => cx.emit(StateEvent::FilesFailed(Returned {
                         text,
                         files,
                         reason: failure_reason(&error),
-                    }));
+                    })),
                 }
                 cx.notify();
             })
@@ -3039,15 +3050,23 @@ impl AppState {
         cx.notify();
     }
 
-    fn enter(&mut self, channel: ChannelId) {
+    fn close_channel(&mut self) {
         self.held = None;
         self.replying = None;
         self.seen.clear();
         self.arrived.clear();
-        self.divider = self.divider_for(channel);
-        self.selected = Some(channel);
+        self.divider = None;
+        self.selected = None;
         self.halt();
         self.inspector = None;
+        self.pending.clear();
+        self.unload();
+    }
+
+    fn enter(&mut self, channel: ChannelId) {
+        self.close_channel();
+        self.divider = self.divider_for(channel);
+        self.selected = Some(channel);
         if let Some(settings) = &mut self.settings {
             settings.back = None;
             match settings.target {
@@ -3056,10 +3075,8 @@ impl AppState {
                 Target::Me => {}
             }
         }
-        self.pending.clear();
         self.forget_finished_runs();
         self.send_focus();
-        self.unload();
     }
 
     fn unload(&mut self) {
@@ -3070,6 +3087,7 @@ impl AppState {
         self.ahead = Ahead::Newest;
         self.skipped = None;
         self.following = true;
+        self.landing = Landing::Unread;
     }
 
     fn visit(&mut self, archived: Option<ChannelId>) {
@@ -3087,6 +3105,10 @@ impl AppState {
             }
         }
         None
+    }
+
+    pub fn landing(&self) -> Landing {
+        self.landing
     }
 
     pub fn is_detached(&self) -> bool {
@@ -3116,8 +3138,14 @@ impl AppState {
         if !self.is_detached() {
             return;
         }
-        self.divider = None;
         self.return_to_newest(cx);
+        self.landing = Landing::End;
+    }
+
+    fn sent_from(&mut self, channel: ChannelId, window: u64, cx: &mut Context<Self>) {
+        if self.selected == Some(channel) && self.window == window {
+            self.leave_window(cx);
+        }
     }
 
     fn open_message(&mut self, found: &Found, cx: &mut Context<Self>) {
@@ -3275,14 +3303,30 @@ impl AppState {
         };
         self.search.mode = Mode::Closed;
         self.target = None;
-        if let Some(channel) = channel
-            && self.window != window
-        {
-            self.go_back(channel, cx);
+        if self.window != window {
+            match channel {
+                Some(channel) => self.go_back(channel, cx),
+                None => {
+                    self.close_channel();
+                    self.close_settings_of_channel();
+                    self.visit(None);
+                }
+            }
         }
         self.view = view;
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
+    }
+
+    fn close_settings_of_channel(&mut self) {
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        match settings.target {
+            Target::Channel(_) => self.settings = None,
+            Target::Agent(_) => {}
+            Target::Me => {}
+        }
     }
 
     fn go_back(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
@@ -3445,7 +3489,6 @@ impl AppState {
         } = draft;
         let text = body.trim().to_string();
         if !files.is_empty() {
-            self.leave_window(cx);
             return self.send_files(text, addressed, files, cx);
         }
         if text.is_empty() {
@@ -3968,6 +4011,14 @@ impl AppState {
             }
         }
         self.messages = messages;
+        if let Some(cursor) = self.cursors.get(&channel) {
+            for message in &self.messages {
+                let MessageId(raw) = message.id;
+                if raw > 0 && message.id <= *cursor {
+                    self.seen.insert(message.id);
+                }
+            }
+        }
         self.merge_fires(page.automations);
         if let Some(chains) = page.chains {
             self.replace_chains(link::surface_id(channel), chains);
