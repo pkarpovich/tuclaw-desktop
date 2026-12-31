@@ -12,7 +12,7 @@ background. Nothing on screen is a system control.
 
 Enter sends; Shift+Enter breaks the line. Clicking the composer focuses it, and it grows with its
 text — there is no selection, no mouse caret placement and no height cap. Several controls are drawn
-and inert on purpose: the search field and its `⌘K` hint, the sidebar toggle, the back and forward
+and inert on purpose: the sidebar toggle, the back and forward
 arrows, the feed header's two trailing chips, and the composer's icon row and `Talk` chip. Times are
 shown in UTC, not in the local zone.
 

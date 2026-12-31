@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription,
-    Window, actions, anchored, deferred, div, point, prelude::*, px,
+    AnyElement, App, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
+    Subscription, Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_kit::base::TextSelection;
 
@@ -18,6 +18,7 @@ use crate::inspector::{self, InspectorActions, InspectorInput, OnClose, OnFilter
 use crate::local;
 use crate::profile_panel::ProfilePanel;
 use crate::runlog::OnDisclose;
+use crate::search::{self, SearchView};
 use crate::settings_panel::{self, SettingsPanel};
 
 #[derive(Clone)]
@@ -32,7 +33,11 @@ use crate::state::{AppState, Link, SidebarVisibility, StateEvent, View};
 use crate::theme;
 use crate::viewer;
 
-actions!(tuclaw_shell, [ToggleSidebar]);
+actions!(tuclaw_shell, [ToggleSidebar, OpenSearch]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("cmd-k", OpenSearch, None)]);
+}
 
 const TOOLBAR_HEIGHT: f32 = 48.;
 const HAIRLINE: f32 = 1.;
@@ -64,6 +69,7 @@ pub struct Shell {
     agents: Entity<AgentsView>,
     automations: Entity<AutomationsView>,
     channels: Entity<ChannelsView>,
+    search: Entity<SearchView>,
     settings: Option<SlotPanel>,
     copy_menu: Option<CopyMenu>,
     viewer_focus: FocusHandle,
@@ -105,6 +111,7 @@ impl Shell {
                 StateEvent::ReplyStarted => {}
                 StateEvent::ChainsChanged => {}
                 StateEvent::FilesFailed(_) => {}
+                StateEvent::WindowOpened => {}
             },
         );
         let built = state.clone();
@@ -117,6 +124,22 @@ impl Shell {
         let automations = cx.new(|cx| AutomationsView::new(built, cx));
         let built = state.clone();
         let channels = cx.new(|cx| ChannelsView::new(built, window, cx));
+        let opener = cx.weak_entity();
+        let handle = window.window_handle();
+        App::on_action(cx, move |_: &OpenSearch, cx| {
+            let opener = opener.clone();
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_root, window, cx| {
+                        opener
+                            .update(cx, |shell, cx| shell.open_search(window, cx))
+                            .ok();
+                    })
+                    .ok();
+            });
+        });
+        let built = state.clone();
+        let search = cx.new(|cx| SearchView::new(built, window, cx));
         Shell {
             state,
             sidebar,
@@ -124,6 +147,7 @@ impl Shell {
             agents,
             automations,
             channels,
+            search,
             settings: None,
             copy_menu: None,
             viewer_focus: cx.focus_handle(),
@@ -200,6 +224,11 @@ impl Shell {
     }
 
     fn body(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.state.read(cx).is_searching() {
+            let mut cards = vec![self.search_card(cx)];
+            cards.extend(self.side_card(cx));
+            return cards;
+        }
         let state = self.state.read(cx);
         let view = state.view();
         match view {
@@ -262,16 +291,65 @@ impl Shell {
                         .child(self.feed.clone())
                         .into_any_element(),
                 ];
-                if let Some(panel) = self.settings_card() {
-                    cards.push(panel);
-                } else if let Some(panel) = self.automations_card(cx) {
-                    cards.push(panel);
-                } else if let Some(panel) = self.inspector_card(cx) {
-                    cards.push(panel);
-                }
+                cards.extend(self.side_card(cx));
                 cards
             }
         }
+    }
+
+    fn side_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(panel) = self.settings_card() {
+            return Some(panel);
+        }
+        if let Some(panel) = self.automations_card(cx) {
+            return Some(panel);
+        }
+        self.inspector_card(cx)
+    }
+
+    fn search_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        card()
+            .id("content-card")
+            .debug_selector(|| "content-card".to_string())
+            .flex_row()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(search::WIDTH))
+                    .min_h(px(0.))
+                    .border_r_1()
+                    .border_color(theme::hairline())
+                    .child(self.search.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(search::chat_header(&self.state, cx))
+                    .child(div().flex_1().min_h(px(0.)).child(self.feed.clone())),
+            )
+            .into_any_element()
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| state.open_search(cx));
+        self.search.update(cx, |view, cx| view.focus(window, cx));
+    }
+
+    fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        button("bar-search")
+            .accessibility_label("Search messages ⌘K")
+            .size(px(28.))
+            .rounded(px(7.))
+            .hover(|style| style.bg(theme::sunken()))
+            .on_click(cx.listener(|shell, _event, window, cx| shell.open_search(window, cx)))
+            .child(icon(Glyph::Search, px(15.), theme::text_secondary()))
     }
 
     fn automations_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -414,34 +492,43 @@ impl Shell {
         )
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.state.read(cx).sidebar();
         let lights_end = GUTTER + CONTENT_INSET + TRAFFIC_LIGHTS_WIDTH + TRAFFIC_LIGHTS_GAP;
-        let (lead, actions) = {
+        let searching = self.state.read(cx).is_searching();
+        let search_button = self.search_button(cx).into_any_element();
+        let (lead, actions) = if searching {
+            let focused = self.search.read(cx).is_focused(window, cx);
+            let bar = self
+                .search
+                .update(cx, |view, cx| view.bar(focused, cx).into_any_element());
+            (bar, Vec::new())
+        } else {
             let state = self.state.read(cx);
             match state.view() {
                 View::Conversation => {
                     let mut actions = feed::bar_actions(&self.state, cx);
                     let at = actions.len().saturating_sub(1);
-                    actions.insert(at, search_button().into_any_element());
+                    actions.insert(at, search_button);
                     (feed::bar_lead(&self.state, cx), actions)
                 }
                 View::Agents => (
                     heading("Agents", agents::summary(&state.people())),
-                    vec![search_button().into_any_element()],
+                    vec![search_button],
                 ),
                 View::Automations => (
                     heading("Automations", automations_view::summary(state)),
-                    vec![search_button().into_any_element()],
+                    vec![search_button],
                 ),
                 View::Channels => (
                     heading("Channels", channels_view::summary(state)),
-                    vec![search_button().into_any_element()],
+                    vec![search_button],
                 ),
             }
         };
         let mut actions = actions;
         match self.state.read(cx).view() {
+            View::Channels if searching => {}
             View::Channels => actions.push(self.new_group_button(cx).into_any_element()),
             View::Conversation => {}
             View::Agents => {}
@@ -572,7 +659,7 @@ impl Render for Shell {
                     cx.notify();
                 }),
             )
-            .child(self.top_bar(cx))
+            .child(self.top_bar(window, cx))
             .child(columns.children(body))
             .children(viewer::viewer(&self.state, &self.viewer_focus, window, cx))
             .children(self.copy_menu(cx))
@@ -673,15 +760,6 @@ fn heading(title: &'static str, detail: String) -> AnyElement {
                 .child(detail),
         )
         .into_any_element()
-}
-
-fn search_button() -> impl IntoElement {
-    button("bar-search")
-        .accessibility_label("Search everything ⌘K")
-        .size(px(28.))
-        .rounded(px(7.))
-        .hover(|style| style.bg(theme::sunken()))
-        .child(icon(Glyph::Search, px(15.), theme::text_secondary()))
 }
 
 #[cfg(test)]

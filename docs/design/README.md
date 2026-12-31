@@ -36,7 +36,6 @@ out of scope** — do not build it, and do not treat its absence as a defect:
   notifications / Disconnect) — v1 shows agent cards, not an editor
 - the **channel chips on agent cards** (`#downloads`, `#movie-night`, `night-shift`, `all channels`) — the
   domain has no agent-to-channel membership in v1, and some of those values are not channels at all
-- the search field's behaviour — it is rendered as a static affordance, it searches nothing
 - the reaction row
 
 - the **"2 running" pill** on a channel row, the **plain activity dot** on `smart-home` and

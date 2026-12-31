@@ -32,6 +32,7 @@ pub mod rail;
 pub mod recorder;
 pub mod rich;
 pub mod runlog;
+pub mod search;
 pub mod settings_panel;
 pub mod shell;
 pub mod sidebar;
@@ -63,6 +64,7 @@ pub fn run() {
             composer::bind_keys(cx);
             feed::bind_keys(cx);
             viewer::bind_keys(cx);
+            shell::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

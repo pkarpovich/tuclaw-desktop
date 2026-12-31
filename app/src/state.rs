@@ -30,11 +30,13 @@ use crate::pictures::{self, Remote, Shelf, Step, Turn, Viewed, Viewer, ZoomStep}
 use crate::plain;
 use crate::recorder::{NoRecorder, Recorder, Take};
 use crate::runlog::{self, Disclosure, RunLog};
+use crate::search::{Found, Mode, Phase, Search, Shelf as Filed};
 
 const PAGE: u32 = 50;
 const TICK: Duration = Duration::from_millis(200);
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 const ALERT_LIMIT: usize = 180;
+const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -42,6 +44,13 @@ pub enum View {
     Agents,
     Automations,
     Channels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    Newest,
+    More,
+    Loading,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +109,7 @@ pub enum StateEvent {
     ReplyStarted,
     ChainsChanged,
     FilesFailed(Returned),
+    WindowOpened,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +213,11 @@ pub struct AppState {
     selected: Option<ChannelId>,
     messages: Vec<Message>,
     history: History,
+    ahead: Ahead,
+    skipped: Option<MessageId>,
+    target: Option<MessageId>,
+    visiting: Option<ChannelId>,
+    search: Search,
     runs: BTreeMap<RunId, Run>,
     queued: Vec<Run>,
     early: HashMap<RunId, Vec<TextDelta>>,
@@ -275,6 +290,11 @@ impl AppState {
             selected: None,
             messages: Vec::new(),
             history: History::Unknown,
+            ahead: Ahead::Newest,
+            skipped: None,
+            target: None,
+            visiting: None,
+            search: Search::default(),
             runs: BTreeMap::new(),
             queued: Vec::new(),
             early: HashMap::new(),
@@ -364,6 +384,7 @@ impl AppState {
 
     pub fn open_channels(&mut self, cx: &mut Context<Self>) {
         self.view = View::Channels;
+        self.search.mode = Mode::Closed;
         self.channels_error = None;
         cx.notify();
     }
@@ -740,6 +761,19 @@ impl AppState {
             }
             channels.push(channel);
         }
+        if let Some(visiting) = self.visiting {
+            for surface in &self.surfaces {
+                if link::channel_id(surface.id) != visiting || surface.archived_at.is_none() {
+                    continue;
+                }
+                let mut channel = link::channel(surface, &self.groups);
+                channel.group = Some("Archived".to_string());
+                channel.unread = 0;
+                channel.replies = 0;
+                channel.marked = false;
+                channels.push(channel);
+            }
+        }
         self.channels = channels;
         if let Some(selected) = self.selected {
             let mut visible = false;
@@ -816,6 +850,10 @@ impl AppState {
     }
 
     pub fn read_to_end(&mut self, cx: &mut Context<Self>) {
+        if self.is_detached() {
+            self.return_to_newest(cx);
+            return;
+        }
         for message in &self.messages {
             let MessageId(raw) = message.id;
             if raw > 0 {
@@ -836,7 +874,7 @@ impl AppState {
     }
 
     pub fn set_following(&mut self, following: bool) {
-        self.following = following;
+        self.following = following && !self.is_detached();
     }
 
     fn divider_for(&self, channel: ChannelId) -> Option<MessageId> {
@@ -951,7 +989,7 @@ impl AppState {
         let Some(channel) = self.selected else {
             return;
         };
-        if self.held == Some(channel) {
+        if self.held == Some(channel) || self.is_detached() {
             return;
         }
         let mut ordered = Vec::new();
@@ -1027,7 +1065,7 @@ impl AppState {
             }
         }
         let mut loaded = None;
-        if self.selected == Some(channel) {
+        if self.selected == Some(channel) && !self.is_detached() {
             for message in &self.messages {
                 let MessageId(raw) = message.id;
                 if raw > 0 {
@@ -1365,6 +1403,9 @@ impl AppState {
             }
         };
         self.recording = Recording::Sending;
+        if self.selected == Some(channel) && self.is_detached() {
+            self.return_to_newest(cx);
+        }
         let request = self.client.post_voice(
             link::surface_id(channel),
             VoicePost {
@@ -2190,6 +2231,7 @@ impl AppState {
 
     pub fn open_task(&mut self, id: v3::TaskId, cx: &mut Context<Self>) {
         self.view = View::Automations;
+        self.search.mode = Mode::Closed;
         self.selected_task = Some(id.clone());
         self.load_task_runs(id, cx);
         cx.notify();
@@ -2970,41 +3012,354 @@ impl AppState {
             return;
         }
         self.view = View::Conversation;
+        self.search.mode = Mode::Closed;
+        if self.selected == Some(channel) && self.is_detached() {
+            self.return_to_newest(cx);
+        }
+        self.target = None;
         if self.held == Some(channel) && self.selected == Some(channel) {
             self.held = None;
             self.read_to_newest(cx);
         }
         if self.selected != Some(channel) {
-            self.held = None;
-            self.replying = None;
-            self.seen.clear();
-            self.arrived.clear();
-            self.following = true;
-            self.divider = self.divider_for(channel);
-            self.selected = Some(channel);
-            self.halt();
-            self.inspector = None;
-            self.fires.clear();
-            if let Some(settings) = &mut self.settings {
-                settings.back = None;
-                match settings.target {
-                    Target::Channel(_) => settings.target = Target::Channel(channel),
-                    Target::Agent(_) => {}
-                    Target::Me => {}
-                }
-            }
-            self.messages.clear();
-            self.history = History::Unknown;
-            self.pending.clear();
-            self.forget_finished_runs();
-            self.send_focus();
+            self.enter(channel);
+            self.visit(None);
             self.load_page(channel, cx);
         }
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
     }
 
+    fn enter(&mut self, channel: ChannelId) {
+        self.held = None;
+        self.replying = None;
+        self.seen.clear();
+        self.arrived.clear();
+        self.divider = self.divider_for(channel);
+        self.selected = Some(channel);
+        self.halt();
+        self.inspector = None;
+        if let Some(settings) = &mut self.settings {
+            settings.back = None;
+            match settings.target {
+                Target::Channel(_) => settings.target = Target::Channel(channel),
+                Target::Agent(_) => {}
+                Target::Me => {}
+            }
+        }
+        self.pending.clear();
+        self.forget_finished_runs();
+        self.send_focus();
+        self.unload();
+    }
+
+    fn unload(&mut self) {
+        self.messages.clear();
+        self.fires.clear();
+        self.history = History::Unknown;
+        self.ahead = Ahead::Newest;
+        self.skipped = None;
+        self.following = true;
+    }
+
+    fn visit(&mut self, archived: Option<ChannelId>) {
+        if self.visiting == archived {
+            return;
+        }
+        self.visiting = archived;
+        self.rebuild_channels();
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.ahead != Ahead::Newest
+    }
+
+    pub fn ahead(&self) -> Ahead {
+        self.ahead
+    }
+
+    pub fn target(&self) -> Option<MessageId> {
+        self.target
+    }
+
+    pub fn return_to_newest(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected else {
+            return;
+        };
+        self.target = None;
+        self.unload();
+        self.load_page(channel, cx);
+        cx.emit(StateEvent::WindowOpened);
+        cx.notify();
+    }
+
+    fn open_message(&mut self, found: &Found, cx: &mut Context<Self>) {
+        let mut loaded = false;
+        if self.selected == Some(found.channel) {
+            for message in &self.messages {
+                if message.id == found.message {
+                    loaded = true;
+                }
+            }
+        }
+        self.view = View::Conversation;
+        self.target = Some(found.message);
+        if loaded {
+            cx.emit(StateEvent::Reveal(found.message));
+            cx.notify();
+            return;
+        }
+        self.visit(match found.shelf {
+            Filed::Archived => Some(found.channel),
+            Filed::Listed => None,
+        });
+        if self.selected == Some(found.channel) {
+            self.unload();
+        } else {
+            self.enter(found.channel);
+        }
+        self.following = false;
+        self.ahead = Ahead::Loading;
+        let (channel, target) = (found.channel, found.message);
+        let request = self.client.messages_around(
+            link::surface_id(channel),
+            link::v3_message_id(target),
+            PAGE,
+        );
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                if state.selected == Some(channel) && state.target == Some(target) {
+                    state.newer_loaded(page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.emit(StateEvent::WindowOpened);
+        cx.notify();
+    }
+
+    pub fn load_newer(&mut self, cx: &mut Context<Self>) {
+        match self.ahead {
+            Ahead::More => {}
+            Ahead::Newest => return,
+            Ahead::Loading => return,
+        }
+        let (Some(channel), Some(last)) = (self.selected, self.messages.last()) else {
+            return;
+        };
+        let last = last.id;
+        self.ahead = Ahead::Loading;
+        let request =
+            self.client
+                .messages_after(link::surface_id(channel), link::v3_message_id(last), PAGE);
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                let still = state.messages.last().map(|message| message.id) == Some(last);
+                if state.selected == Some(channel) && still {
+                    state.newer_loaded(page, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn newer_loaded(
+        &mut self,
+        page: Result<v3::MessagesPage, v3::ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                self.ahead = Ahead::More;
+                if self.messages.is_empty() {
+                    self.search.phase = Phase::Failed(failure_reason(&error));
+                    self.return_to_newest(cx);
+                }
+                return;
+            }
+        };
+        let opened = self.messages.is_empty();
+        if opened {
+            self.history = if page.has_more {
+                History::More
+            } else {
+                History::Complete
+            };
+        }
+        for message in &page.messages {
+            self.messages.push(link::message(message));
+        }
+        let last = self.messages.last().map(|message| message.id);
+        self.ahead = if page.has_newer == Some(true) || self.skipped > last {
+            Ahead::More
+        } else {
+            Ahead::Newest
+        };
+        self.merge_fires(page.automations);
+        if let (Some(chains), Some(channel)) = (page.chains, self.selected) {
+            self.replace_chains(link::surface_id(channel), chains);
+        }
+        self.fill_waveforms(cx);
+        self.fill_message_pictures(cx);
+        self.fill_files(cx);
+        self.open_failed_logs(cx);
+        cx.emit(if opened {
+            StateEvent::MessagesLoaded
+        } else {
+            StateEvent::OlderLoaded
+        });
+        cx.notify();
+    }
+
+    pub fn search(&self) -> &Search {
+        &self.search
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.mode != Mode::Closed
+    }
+
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.is_searching() {
+            return;
+        }
+        self.search.mode = Mode::Open {
+            view: self.view,
+            channel: self.selected,
+        };
+        cx.notify();
+    }
+
+    pub fn leave_search(&mut self, cx: &mut Context<Self>) {
+        let Mode::Open { view, channel } = self.search.mode else {
+            return;
+        };
+        self.search.mode = Mode::Closed;
+        self.target = None;
+        if let Some(channel) = channel {
+            self.select(channel, cx);
+        }
+        self.view = view;
+        cx.notify();
+    }
+
+    pub fn stay_in_channel(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = Mode::Closed;
+        self.view = View::Conversation;
+        cx.emit(StateEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    pub fn set_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_string();
+        if self.search.query == query {
+            return;
+        }
+        self.search.query = query.clone();
+        self.search.asked += 1;
+        self.search.chosen = None;
+        if query.is_empty() {
+            self.search.results.clear();
+            self.search.total = 0;
+            self.search.channels = 0;
+            self.search.more = false;
+            self.search.phase = Phase::Idle;
+            cx.notify();
+            return;
+        }
+        self.search.phase = Phase::Loading;
+        let asked = self.search.asked;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_PAUSE).await;
+            this.update(cx, |state, cx| {
+                if state.search.asked == asked {
+                    state.request_results(None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn search_older(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.search.results.last() else {
+            return;
+        };
+        if !self.search.more || self.search.phase == Phase::Loading {
+            return;
+        }
+        let last = last.message;
+        self.search.phase = Phase::Loading;
+        self.request_results(Some(last), cx);
+        cx.notify();
+    }
+
+    fn request_results(&mut self, before: Option<MessageId>, cx: &mut Context<Self>) {
+        let asked = self.search.asked;
+        let request = self
+            .client
+            .search(&self.search.query, before.map(link::v3_message_id));
+        cx.spawn(async move |this, cx| {
+            let page = request.await;
+            this.update(cx, |state, cx| {
+                if state.search.asked != asked {
+                    return;
+                }
+                match page {
+                    Ok(page) => state.results_loaded(before, page),
+                    Err(error) => state.search.phase = Phase::Failed(failure_reason(&error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn results_loaded(&mut self, before: Option<MessageId>, page: v3::SearchPage) {
+        if before.is_none() {
+            self.search.results.clear();
+        }
+        for result in page.results {
+            self.search
+                .results
+                .push(link::found(result, &self.surfaces));
+        }
+        self.search.more = page.has_more;
+        self.search.total = page.total as usize;
+        self.search.channels = page.surface_count as usize;
+        self.search.phase = Phase::Ready;
+    }
+
+    pub fn choose_result(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let mut chosen = None;
+        for found in &self.search.results {
+            if found.message == message {
+                chosen = Some(found.clone());
+            }
+        }
+        let Some(found) = chosen else {
+            return;
+        };
+        self.search.chosen = Some(message);
+        self.open_message(&found, cx);
+    }
+
+    pub fn step_result(&mut self, step: Direction, cx: &mut Context<Self>) {
+        let Some(next) = self.search.next(step) else {
+            return;
+        };
+        self.choose_result(next, cx);
+    }
+
     pub fn activate_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
+        self.search.mode = Mode::Closed;
         match segment {
             Segment::Agents => self.view = View::Agents,
             Segment::Channel => self.view = View::Conversation,
@@ -3035,6 +3390,9 @@ impl AppState {
         } = draft;
         let text = body.trim().to_string();
         if !files.is_empty() {
+            if self.is_detached() {
+                self.return_to_newest(cx);
+            }
             return self.send_files(text, addressed, files, cx);
         }
         if text.is_empty() {
@@ -3043,6 +3401,9 @@ impl AppState {
         let Some(channel) = self.selected else {
             bail!("no channel is selected");
         };
+        if self.is_detached() {
+            self.return_to_newest(cx);
+        }
         let client_message_id = ClientMessageId::random();
         let reply_to = self.replying.take();
         self.next_local -= 1;
@@ -3102,6 +3463,9 @@ impl AppState {
         }
         if !offered {
             return;
+        }
+        if self.is_detached() {
+            self.return_to_newest(cx);
         }
         let client_message_id = ClientMessageId::random();
         self.next_local -= 1;
@@ -3384,6 +3748,17 @@ impl AppState {
         self.history
     }
 
+    fn oldest_loaded(&self) -> Option<v3::MessageId> {
+        let mut oldest = None;
+        for message in &self.messages {
+            let MessageId(raw) = message.id;
+            if raw > 0 {
+                oldest = Some(oldest.map_or(raw, |current: i64| current.min(raw)));
+            }
+        }
+        oldest.map(v3::MessageId)
+    }
+
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
         match self.history {
             History::More => {}
@@ -3394,14 +3769,7 @@ impl AppState {
         let Some(channel) = self.selected else {
             return;
         };
-        let mut oldest = None;
-        for message in &self.messages {
-            let MessageId(raw) = message.id;
-            if raw > 0 {
-                oldest = Some(oldest.map_or(raw, |current: i64| current.min(raw)));
-            }
-        }
-        let Some(oldest) = oldest else {
+        let Some(v3::MessageId(oldest)) = self.oldest_loaded() else {
             return;
         };
         self.history = History::Loading;
@@ -3410,8 +3778,12 @@ impl AppState {
                 .messages_before(link::surface_id(channel), v3::MessageId(oldest), PAGE);
         cx.spawn(async move |this, cx| {
             let page = request.await;
-            this.update(cx, |state, cx| state.older_loaded(channel, page, cx))
-                .ok();
+            this.update(cx, |state, cx| {
+                if state.oldest_loaded() == Some(v3::MessageId(oldest)) {
+                    state.older_loaded(channel, page, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -3480,7 +3852,7 @@ impl AppState {
         page: Result<v3::MessagesPage, v3::ApiError>,
         cx: &mut Context<Self>,
     ) {
-        if self.selected != Some(channel) {
+        if self.selected != Some(channel) || self.is_detached() {
             return;
         }
         let page = match page {
@@ -3551,7 +3923,9 @@ impl AppState {
             }
             self.selected = Some(selected);
             self.send_focus();
-            self.load_page(selected, cx);
+            if !self.is_detached() {
+                self.load_page(selected, cx);
+            }
         }
         cx.emit(StateEvent::SelectionChanged);
         cx.notify();
@@ -3861,6 +4235,11 @@ impl AppState {
             self.arrived.insert(link::message_id(message.id));
         }
         self.close_replies(message);
+        if self.is_detached() {
+            self.skipped = self.skipped.max(Some(link::message_id(message.id)));
+            cx.notify();
+            return;
+        }
         let mapped = link::message(message);
         let mut pending = None;
         if let Some(id) = &message.client_message_id {

@@ -10,6 +10,8 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::search::{Found, Piece, Shelf};
+
 const VOICE_HEADER: &str = "[Voice message";
 const SILENT: &str = "[SILENT]";
 
@@ -52,6 +54,35 @@ pub fn group_title(group: &v3::Group) -> String {
         Some(emoji) if !emoji.is_empty() => format!("{emoji}  {}", group.name),
         Some(_) => group.name.clone(),
         None => group.name.clone(),
+    }
+}
+
+pub fn found(result: v3::SearchResult, surfaces: &[v3::Surface]) -> Found {
+    let mut name = String::new();
+    let mut shelf = Shelf::Listed;
+    for surface in surfaces {
+        if surface.id == result.surface_id {
+            name = surface.name.clone();
+            if surface.archived_at.is_some() {
+                shelf = Shelf::Archived;
+            }
+        }
+    }
+    let mut snippet = Vec::new();
+    for part in result.snippet {
+        snippet.push(Piece {
+            text: part.text,
+            hit: part.hit,
+        });
+    }
+    Found {
+        message: message_id(result.message_id),
+        channel: channel_id(result.surface_id),
+        name,
+        shelf,
+        author: author(&result.author),
+        at: result.created_at,
+        snippet,
     }
 }
 
@@ -211,15 +242,19 @@ pub fn avatar_url(picture: &Picture) -> v3::AvatarUrl {
     v3::AvatarUrl(url.clone())
 }
 
-pub fn message(message: &v3::Message) -> Message {
-    let v3::MessageId(id) = message.id;
-    let author = match (message.author.kind, message.author.agent_id) {
+fn author(author: &v3::Author) -> Author {
+    match (author.kind, author.agent_id) {
         (v3::AuthorKind::User, _) => Author::User,
         (v3::AuthorKind::Agent, Some(agent)) => Author::Agent(agent_id(agent)),
         (v3::AuthorKind::Agent, None) => Author::System,
         (v3::AuthorKind::System, _) => Author::System,
         (v3::AuthorKind::Unknown, _) => Author::System,
-    };
+    }
+}
+
+pub fn message(message: &v3::Message) -> Message {
+    let v3::MessageId(id) = message.id;
+    let author = author(&message.author);
     let voice = voice(&message.attachments);
     let text = match voice {
         Some(_) => transcript(&message.text),
