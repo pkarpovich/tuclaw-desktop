@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, HighlightStyle, IntoElement, Render,
-    SharedString, StyledText, Subscription, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, StyledText, Subscription, Window, div, prelude::*, px,
 };
 use gpui_kit::base::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use time::OffsetDateTime;
@@ -74,14 +74,17 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn next(&self, step: Direction) -> Option<MessageId> {
-        let mut at = None;
+    fn position(&self) -> Option<usize> {
         for (index, found) in self.results.iter().enumerate() {
             if Some(found.message) == self.chosen {
-                at = Some(index);
+                return Some(index);
             }
         }
-        let index = match (at, step) {
+        None
+    }
+
+    pub fn next(&self, step: Direction) -> Option<MessageId> {
+        let index = match (self.position(), step) {
             (None, Direction::Down) => 0,
             (None, Direction::Up) => return None,
             (Some(at), Direction::Down) => at + 1,
@@ -131,6 +134,7 @@ fn day(at: OffsetDateTime, now: OffsetDateTime) -> String {
 pub struct SearchView {
     state: Entity<AppState>,
     input: Entity<InputState>,
+    scroll: ScrollHandle,
     _observation: Subscription,
     _typing: Subscription,
 }
@@ -144,6 +148,7 @@ impl SearchView {
         SearchView {
             state,
             input,
+            scroll: ScrollHandle::new(),
             _observation: observation,
             _typing: typing,
         }
@@ -190,6 +195,9 @@ impl SearchView {
         cx.stop_propagation();
         self.state
             .update(cx, |state, cx| state.step_result(step, cx));
+        if let Some(index) = self.state.read(cx).search().position() {
+            self.scroll.scroll_to_item(index);
+        }
     }
 
     pub fn bar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -415,6 +423,7 @@ impl Render for SearchView {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(8.))
             .gap(px(2.))
             .children(rows)
@@ -614,6 +623,20 @@ mod tests {
             assert_eq!(state.search().results.len(), 100);
             assert_eq!(state.search().results[50].message, MessageId(350));
         });
+    }
+
+    #[gpui::test]
+    fn the_chosen_result_stays_on_the_screen_while_arrows_move_it(cx: &mut TestAppContext) {
+        let (_mock, state) = long(cx);
+        let cx = searched(cx, &state, "message");
+        for _ in 0..30 {
+            cx.simulate_keystrokes("down");
+        }
+        cx.run_until_parked();
+        let list = cx.debug_bounds("search-results").expect("results");
+        let row = cx.debug_bounds("search-result-371").expect("the row");
+        assert!(row.bottom() <= list.bottom(), "{row:?} is below {list:?}");
+        assert!(row.top() >= list.top());
     }
 
     #[gpui::test]

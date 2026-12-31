@@ -3353,6 +3353,9 @@ impl AppState {
 
     pub fn step_result(&mut self, step: Direction, cx: &mut Context<Self>) {
         let Some(next) = self.search.next(step) else {
+            if step == Direction::Down {
+                self.search_older(cx);
+            }
             return;
         };
         self.choose_result(next, cx);
