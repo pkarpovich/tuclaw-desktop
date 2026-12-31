@@ -89,7 +89,7 @@ pub fn candidates<'a>(
     let query = query.trim().to_lowercase();
     let mut found = Vec::new();
     for agent in directory {
-        if agent.archived_at.is_some() {
+        if agent.archived_at.is_some() || agent.guest {
             continue;
         }
         let mut wired = false;

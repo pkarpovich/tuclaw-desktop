@@ -592,6 +592,75 @@ pub struct Agent {
     /// When it was archived (v3.21); `None` while it is active.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub archived_at: Option<OffsetDateTime>,
+    /// Whether a remote session plays it (v3.30): it joined one channel by a link and has no model.
+    #[serde(default)]
+    pub guest: bool,
+}
+
+/// Identifies an invite link.
+///
+/// # Examples
+///
+/// ```
+/// use tuclaw_core::v3::InviteId;
+///
+/// let id: InviteId = serde_json::from_str("12").unwrap();
+/// assert_eq!(id, InviteId(12));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InviteId(pub i64);
+
+/// A link just made: the only answer that carries its address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewInvite {
+    /// The link's identifier.
+    pub id: InviteId,
+    /// The one-time address to give to a remote session.
+    pub url: String,
+    /// When it was made.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When it stops working.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// A link nobody used yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    /// The link's identifier.
+    pub id: InviteId,
+    /// When it was made.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When it stops working.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// A guest that is in a channel now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    /// Its agent.
+    pub agent_id: AgentId,
+    /// When this visit began.
+    #[serde(with = "time::serde::rfc3339")]
+    pub joined_at: OffsetDateTime,
+    /// When its session called last.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    /// Whether its session waits for messages now or called in the last minutes.
+    pub connected: bool,
+}
+
+/// What `GET /surfaces/{id}/invites` answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invites {
+    /// The links that still work.
+    pub invites: Vec<Invite>,
+    /// The guests in the channel.
+    pub guests: Vec<Guest>,
 }
 
 /// The person using the client, as `GET /me` answers.
@@ -1867,6 +1936,39 @@ mod tests {
         );
         assert_eq!(surfaces[1].last_message_at, None);
         assert_eq!(surfaces[1].live_run, None);
+    }
+
+    #[test]
+    fn a_guest_and_the_invites_of_a_channel_decode() {
+        let agents: Vec<Agent> = serde_json::from_str(AGENTS).unwrap();
+        assert!(!agents[0].guest);
+        assert_eq!(agents[3].name, "hub");
+        assert!(agents[3].guest);
+        assert_eq!(agents[3].model, "");
+        let made: NewInvite =
+            serde_json::from_str(include_str!("../../testdata/v3/invite_created.json")).unwrap();
+        assert_eq!(made.id, InviteId(12));
+        assert_eq!(made.expires_at, datetime!(2027-01-02 20:00 UTC));
+        assert!(made.url.contains("/join#"));
+        let list: Invites =
+            serde_json::from_str(include_str!("../../testdata/v3/invites.json")).unwrap();
+        assert_eq!(
+            list.invites,
+            vec![Invite {
+                id: InviteId(12),
+                created_at: made.created_at,
+                expires_at: made.expires_at,
+            }]
+        );
+        assert_eq!(
+            list.guests,
+            vec![Guest {
+                agent_id: AgentId(7),
+                joined_at: datetime!(2026-12-31 19:10 UTC),
+                last_seen_at: datetime!(2026-12-31 20:01:30 UTC),
+                connected: true,
+            }]
+        );
     }
 
     #[test]

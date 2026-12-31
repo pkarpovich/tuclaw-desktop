@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use super::dto::{
     Agent, AgentId, AgentPatch, AttachmentId, AvatarSet, AvatarUrl, FilePart, Group, GroupId,
-    GroupPatch, ImageKind, Me, MePatch, MessageId, MessagesPage, NewGroup, Placement, Post, Posted,
-    ReadAnswer, ReplyPost, RunDetail, RunId, SearchPage, Seq, Surface, SurfaceId, SurfacePatch,
-    Task, TaskId, TaskRun, VoicePost, WiringChange,
+    GroupPatch, ImageKind, InviteId, Invites, Me, MePatch, MessageId, MessagesPage, NewGroup,
+    NewInvite, Placement, Post, Posted, ReadAnswer, ReplyPost, RunDetail, RunId, SearchPage, Seq,
+    Surface, SurfaceId, SurfacePatch, Task, TaskId, TaskRun, VoicePost, WiringChange,
 };
 use super::http::{ClientToken, HttpTransport};
 use super::mock::MockTransport;
@@ -517,9 +517,57 @@ impl Client {
         surface: SurfaceId,
         agent: AgentId,
     ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        self.delete(wiring_path(surface, agent))
+    }
+
+    /// Makes a one-time link into a channel (v3.30); the answer is the only one that carries it.
+    pub fn create_invite(
+        &self,
+        surface: SurfaceId,
+    ) -> impl Future<Output = Result<NewInvite, ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let request = self.transport.send(Request {
+            method: Method::Post,
+            path: format!("/surfaces/{surface}/invites"),
+            body: Body::Empty,
+        });
+        async move { body(request.await?) }
+    }
+
+    /// Fetches a channel's unused links and its guests.
+    pub fn invites(
+        &self,
+        surface: SurfaceId,
+    ) -> impl Future<Output = Result<Invites, ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let request = self.transport.get(&format!("/surfaces/{surface}/invites"));
+        async move { body(request.await?) }
+    }
+
+    /// Revokes a link; one that is already used or revoked is no error.
+    pub fn revoke_invite(
+        &self,
+        invite: InviteId,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        let InviteId(invite) = invite;
+        self.delete(format!("/invites/{invite}"))
+    }
+
+    /// Ends a guest's visit.
+    pub fn remove_guest(
+        &self,
+        surface: SurfaceId,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        let SurfaceId(surface) = surface;
+        let AgentId(agent) = agent;
+        self.delete(format!("/surfaces/{surface}/guests/{agent}"))
+    }
+
+    fn delete(&self, path: String) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
         let request = self.transport.send(Request {
             method: Method::Delete,
-            path: wiring_path(surface, agent),
+            path,
             body: Body::Empty,
         });
         async move {

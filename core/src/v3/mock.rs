@@ -27,12 +27,12 @@ use super::client::AvatarOwner;
 use super::dto::{
     Agent, AgentId, AgentRun, AgentState, Attachment, AttachmentId, AttachmentKind, Author,
     AuthorKind, AvatarSet, AvatarUrl, Binding, Chain, ChainState, Channel, ClientMessageId,
-    ContextUsage, FilePart, FireMark, Group, GroupId, ImageKind, InputId, Me, MePatch, Message,
-    MessageId, MessageKind, MessagesPage, Mirror, Outcome, Pin, Placement, Post, Posted,
-    ReadAnswer, ReplyPost, Role, RowKind, RunDetail, RunId, RunRow, RunStatus, RunSummary,
-    Schedule, ScheduleKind, SearchPage, SearchResult, Seq, SnippetPart, StepRow, SuggestedReplies,
-    Surface, SurfaceId, SurfaceKind, SurfaceRun, Task, TaskId, TaskRun, TaskStatus, ToolUseId,
-    Usage, Wiring, WiringChange,
+    ContextUsage, FilePart, FireMark, Group, GroupId, Guest, ImageKind, InputId, Invite, InviteId,
+    Invites, Me, MePatch, Message, MessageId, MessageKind, MessagesPage, Mirror, NewInvite,
+    Outcome, Pin, Placement, Post, Posted, ReadAnswer, ReplyPost, Role, RowKind, RunDetail, RunId,
+    RunRow, RunStatus, RunSummary, Schedule, ScheduleKind, SearchPage, SearchResult, Seq,
+    SnippetPart, StepRow, SuggestedReplies, Surface, SurfaceId, SurfaceKind, SurfaceRun, Task,
+    TaskId, TaskRun, TaskStatus, ToolUseId, Usage, Wiring, WiringChange,
 };
 use super::frames::{
     AuthMode, Capabilities, ClientFrame, Frame, Gap, Hello, InputAccepted, InputClaimed,
@@ -145,6 +145,8 @@ pub struct Scenario {
     pub gap_once: bool,
     /// The next REST call answers `503 unavailable`.
     pub unavailable_once: bool,
+    /// The daemon has no public address, so it makes no invites (`409`).
+    pub no_public_address: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +249,9 @@ struct World {
     cursors: HashMap<SurfaceId, MessageId>,
     marked: HashSet<SurfaceId>,
     pins: HashMap<SurfaceId, Pin>,
+    invites: Vec<(SurfaceId, Invite)>,
+    guests: Vec<(SurfaceId, Guest)>,
+    next_invite: i64,
     groups: Vec<Group>,
     my_name: String,
     my_description: String,
@@ -371,6 +376,11 @@ impl MockTransport {
     /// Queues a message an agent posts on a surface outside any run, e.g. a picture it linked.
     pub fn agent_posts(&self, surface: SurfaceId, agent: AgentId, text: &str) {
         self.agent_posts_from(surface, agent, text, "user");
+    }
+
+    /// Lets a remote session join a channel by its newest link (v3.30).
+    pub fn guest_joins(&self, surface: SurfaceId, name: &str) -> AgentId {
+        self.lock().admit(surface, name)
     }
 
     /// Queues an agent's answer that offers one-tap replies (v3.12).
@@ -767,6 +777,9 @@ impl World {
             cursors: HashMap::new(),
             marked: HashSet::new(),
             pins: HashMap::new(),
+            invites: Vec::new(),
+            guests: Vec::new(),
+            next_invite: 1,
             groups: Vec::new(),
             my_name: DEFAULT_NAME.into(),
             my_description: String::new(),
@@ -894,6 +907,9 @@ impl World {
             cursors: HashMap::new(),
             marked: HashSet::new(),
             pins: HashMap::new(),
+            invites: Vec::new(),
+            guests: Vec::new(),
+            next_invite: 1,
             groups: Vec::new(),
             my_name,
             my_description,
@@ -1434,6 +1450,7 @@ impl World {
                 let surface = parse_surface(id)?;
                 self.page(surface, query)
             }
+            ["surfaces", id, "invites"] => self.invites_of(parse_surface(id)?),
             ["runs", id] => {
                 let Some(index) = self.run_index(&RunId((*id).to_string())) else {
                     return Err(ApiError::NotFound);
@@ -2590,6 +2607,24 @@ impl World {
             ["surfaces", "order"] => return self.reorder(method, body),
             ["surfaces", id] => return self.patch_surface(parse_surface(id)?, method, body),
             ["groups", id] => return self.change_group(id, method, body),
+            ["surfaces", id, "invites"] => {
+                let (Method::Post, Body::Empty) = (method, body) else {
+                    return Err(ApiError::NotFound);
+                };
+                return self.invite(parse_surface(id)?);
+            }
+            ["invites", id] => {
+                let (Method::Delete, Body::Empty) = (method, body) else {
+                    return Err(ApiError::NotFound);
+                };
+                return self.revoke(id);
+            }
+            ["surfaces", surface, "guests", agent] => {
+                let (Method::Delete, Body::Empty) = (method, body) else {
+                    return Err(ApiError::NotFound);
+                };
+                return self.end_guest(parse_surface(surface)?, parse_agent(agent)?);
+            }
             ["surfaces", surface, "agents", agent] => {
                 let surface = parse_surface(surface)?;
                 let agent = parse_agent(agent)?;
@@ -2789,6 +2824,134 @@ impl World {
             });
         }
         self.surface_view(surface)
+    }
+
+    fn invites_of(&self, surface: SurfaceId) -> Result<Value, ApiError> {
+        self.surface_index(surface)?;
+        let mut list = Invites::default();
+        for (on, invite) in &self.invites {
+            if *on == surface {
+                list.invites.push(invite.clone());
+            }
+        }
+        for (on, guest) in &self.guests {
+            if *on == surface {
+                list.guests.push(guest.clone());
+            }
+        }
+        to_json(&list)
+    }
+
+    fn invite(&mut self, surface: SurfaceId) -> Result<Value, ApiError> {
+        let index = self.surface_index(surface)?;
+        if self.surfaces[index].archived_at.is_some() {
+            return Err(ApiError::Conflict("the channel is archived".into()));
+        }
+        if self.scenario.no_public_address {
+            return Err(ApiError::Conflict(
+                "the daemon has no public address, so a guest could not come in".into(),
+            ));
+        }
+        let id = InviteId(self.next_invite);
+        let url = format!(
+            "https://tuclaw.example.com/join#k7Qm2xV9{}",
+            self.next_invite
+        );
+        self.next_invite += 1;
+        let invite = Invite {
+            id,
+            created_at: self.now,
+            expires_at: self.now + TimeDuration::hours(48),
+        };
+        let made = NewInvite {
+            id,
+            url,
+            created_at: invite.created_at,
+            expires_at: invite.expires_at,
+        };
+        self.invites.push((surface, invite));
+        to_json(&made)
+    }
+
+    fn revoke(&mut self, id: &str) -> Result<Value, ApiError> {
+        let Ok(id) = id.parse::<i64>() else {
+            return Err(ApiError::NotFound);
+        };
+        if id <= 0 || id >= self.next_invite {
+            return Err(ApiError::NotFound);
+        }
+        self.invites
+            .retain(|(_surface, invite)| invite.id != InviteId(id));
+        Ok(Value::Null)
+    }
+
+    fn admit(&mut self, surface: SurfaceId, name: &str) -> AgentId {
+        let mut last = 0;
+        for agent in &self.agents {
+            let AgentId(id) = agent.id;
+            last = last.max(id);
+        }
+        let agent = AgentId(last + 1);
+        self.agents.push(Agent {
+            id: agent,
+            name: name.into(),
+            ident: name.into(),
+            description: format!("Works in the {name} project"),
+            bot_username: None,
+            model: String::new(),
+            state: AgentState::Idle,
+            live_run: None,
+            home_surface_id: Some(surface),
+            avatar_url: None,
+            archived_at: None,
+            guest: true,
+        });
+        for known in &mut self.surfaces {
+            if known.id == surface {
+                known.agents.push(Wiring {
+                    agent_id: agent,
+                    role: Role::Mention,
+                    listens: false,
+                });
+            }
+        }
+        let mut used = None;
+        for (index, (on, _invite)) in self.invites.iter().enumerate() {
+            if *on == surface {
+                used = Some(index);
+            }
+        }
+        if let Some(index) = used {
+            self.invites.remove(index);
+        }
+        self.guests.push((
+            surface,
+            Guest {
+                agent_id: agent,
+                joined_at: self.now,
+                last_seen_at: self.now,
+                connected: true,
+            },
+        ));
+        self.announce_surface(surface);
+        agent
+    }
+
+    fn end_guest(&mut self, surface: SurfaceId, agent: AgentId) -> Result<Value, ApiError> {
+        let mut index = None;
+        for (candidate, (on, guest)) in self.guests.iter().enumerate() {
+            if *on == surface && guest.agent_id == agent {
+                index = Some(candidate);
+            }
+        }
+        let Some(index) = index else {
+            return Err(ApiError::NotFound);
+        };
+        self.guests.remove(index);
+        let index = self.agent_index(agent)?;
+        self.agents[index].archived_at = Some(self.now);
+        self.announce_surface(surface);
+        Ok(Value::Null)
     }
 
     fn unwire(&mut self, surface: SurfaceId, agent: AgentId) -> Result<Value, ApiError> {
@@ -3716,6 +3879,7 @@ fn seed_agents() -> Vec<Agent> {
                 home_surface_id: home.map(SurfaceId),
                 avatar_url: None,
                 archived_at: None,
+                guest: false,
             }
         };
     vec![
@@ -3840,6 +4004,35 @@ mod tests {
             client_message_id: client_message_id.clone(),
             reply_to_message_id: None,
         }
+    }
+
+    #[test]
+    fn a_link_lets_one_guest_in_until_it_is_removed() {
+        let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
+        let client = Client::mock(&mock);
+        let general = SurfaceId(1);
+        let first = block_on(client.create_invite(general)).expect("a link");
+        let second = block_on(client.create_invite(general)).expect("a link");
+        assert_ne!(first.url, second.url);
+        block_on(client.revoke_invite(first.id)).expect("revoked");
+        block_on(client.revoke_invite(first.id)).expect("a revoked link is no error");
+        assert_eq!(
+            block_on(client.revoke_invite(InviteId(99))),
+            Err(ApiError::NotFound)
+        );
+        let hub = mock.guest_joins(general, "hub");
+        let list = block_on(client.invites(general)).expect("the list");
+        assert!(list.invites.is_empty());
+        assert_eq!(list.guests[0].agent_id, hub);
+        block_on(client.remove_guest(general, hub)).expect("removed");
+        assert_eq!(
+            block_on(client.remove_guest(general, hub)),
+            Err(ApiError::NotFound)
+        );
+        assert_eq!(
+            block_on(client.create_invite(SurfaceId(99))),
+            Err(ApiError::NotFound)
+        );
     }
 
     #[test]
@@ -4843,6 +5036,7 @@ mod tests {
             Scenario {
                 gap_once: true,
                 unavailable_once: false,
+                no_public_address: false,
             },
             Pace::Stepped,
         );
@@ -4863,6 +5057,7 @@ mod tests {
             Scenario {
                 gap_once: false,
                 unavailable_once: true,
+                no_public_address: false,
             },
             Pace::Stepped,
         );

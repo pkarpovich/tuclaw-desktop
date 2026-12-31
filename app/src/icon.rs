@@ -22,6 +22,7 @@ icon_assets!(
         File,
         GripVertical,
         Hash,
+        Link,
         List,
         LoaderCircle,
         Lock,
@@ -44,6 +45,7 @@ icon_assets!(
         Square,
         Type,
         Upload,
+        UserPlus,
         X,
         Zap,
         ZoomIn,
@@ -95,10 +97,12 @@ pub enum Glyph {
     ZoomOut,
     Rotate,
     External,
+    Invite,
+    Link,
 }
 
 impl Glyph {
-    pub const ALL: [Glyph; 42] = [
+    pub const ALL: [Glyph; 44] = [
         Glyph::Send,
         Glyph::Mention,
         Glyph::Agents,
@@ -141,6 +145,8 @@ impl Glyph {
         Glyph::ZoomOut,
         Glyph::Rotate,
         Glyph::External,
+        Glyph::Invite,
+        Glyph::Link,
     ];
 
     fn name(self) -> IconName {
@@ -187,6 +193,8 @@ impl Glyph {
             Glyph::ZoomOut => IconName::ZoomOut,
             Glyph::Rotate => IconName::RotateCw,
             Glyph::External => IconName::ExternalLink,
+            Glyph::Invite => IconName::UserPlus,
+            Glyph::Link => IconName::Link,
         }
     }
 }

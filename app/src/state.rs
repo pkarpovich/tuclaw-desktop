@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
-use gpui::{AsyncApp, Context, EventEmitter, Pixels, Point, Task, WeakEntity, point, px};
+use gpui::{
+    AsyncApp, ClipboardItem, Context, EventEmitter, Pixels, Point, Task, WeakEntity, point, px,
+};
 use time::OffsetDateTime;
 use tuclaw_core::model::{
     Agent, AgentId, Attached, AttachedKind, Author, Channel, ChannelId, Choice, FileId, Message,
@@ -22,6 +24,7 @@ use crate::agent_settings::{
 use crate::attention::{IDLE_LIMIT, Idle, NoIdle};
 use crate::audio::{self, Pcm, PeakCache, Speaker, Waveform};
 use crate::files::{self, FileShelf, Picked};
+use crate::invite::Invites;
 use crate::link::{self, Source};
 use crate::notify::Alert;
 use crate::people::{self, Gallery, Me, People};
@@ -214,6 +217,7 @@ pub struct AppState {
     surfaces: Vec<v3::Surface>,
     groups: Vec<v3::Group>,
     channels_error: Option<String>,
+    invites: Invites,
     directory: Vec<v3::Agent>,
     agents: Vec<Agent>,
     channels: Vec<Channel>,
@@ -293,6 +297,7 @@ impl AppState {
             surfaces: Vec::new(),
             groups: Vec::new(),
             channels_error: None,
+            invites: Invites::default(),
             directory: Vec::new(),
             agents: Vec::new(),
             channels: Vec::new(),
@@ -811,6 +816,12 @@ impl AppState {
         if !replaced {
             self.surfaces.push(surface.clone());
         }
+        if self.has_news_of_agents(surface) {
+            self.fetch_agents(cx);
+        }
+        if self.invites.channel == Some(link::channel_id(surface.id)) {
+            self.load_invites(cx);
+        }
         for channel in &mut self.channels {
             if channel.id == link::channel_id(surface.id) {
                 channel.unread = surface.unread as usize;
@@ -819,6 +830,155 @@ impl AppState {
         }
         self.rebuild_channels();
         cx.emit(StateEvent::ChannelsChanged);
+        cx.notify();
+    }
+
+    fn has_news_of_agents(&self, surface: &v3::Surface) -> bool {
+        let mut present = HashSet::new();
+        for agent in &self.directory {
+            if agent.archived_at.is_some() {
+                continue;
+            }
+            if agent.guest {
+                return true;
+            }
+            present.insert(agent.id);
+        }
+        for wiring in &surface.agents {
+            if !present.contains(&wiring.agent_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn fetch_agents(&mut self, cx: &mut Context<Self>) {
+        let request = self.client.agents();
+        cx.spawn(async move |this, cx| {
+            let Ok(agents) = request.await else {
+                return;
+            };
+            this.update(cx, |state, cx| {
+                state.directory = agents;
+                state.refresh_agents();
+                state.fill_pictures(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn invites(&self) -> &Invites {
+        &self.invites
+    }
+
+    pub fn open_invites(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        self.invites = Invites {
+            channel: Some(channel),
+            ..Invites::default()
+        };
+        self.load_invites(cx);
+        cx.notify();
+    }
+
+    fn load_invites(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.invites.channel else {
+            return;
+        };
+        let request = self.client.invites(link::surface_id(channel));
+        cx.spawn(async move |this, cx| {
+            let answer = request.await;
+            this.update(cx, |state, cx| {
+                if state.invites.channel != Some(channel) {
+                    return;
+                }
+                match answer {
+                    Ok(open) => state.invites.open = open,
+                    Err(error) => state.invites.error = Some(invite_message(&error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn create_invite(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.invites.channel else {
+            return;
+        };
+        if self.invites.making {
+            return;
+        }
+        self.invites.making = true;
+        self.invites.error = None;
+        cx.notify();
+        let request = self.client.create_invite(link::surface_id(channel));
+        cx.spawn(async move |this, cx| {
+            let answer = request.await;
+            this.update(cx, |state, cx| {
+                if state.invites.channel != Some(channel) {
+                    return;
+                }
+                state.invites.making = false;
+                match answer {
+                    Ok(made) => {
+                        state.invites.made = Some(made);
+                        state.copy_invite(cx);
+                        state.load_invites(cx);
+                    }
+                    Err(error) => state.invites.error = Some(invite_message(&error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn copy_invite(&mut self, cx: &mut Context<Self>) {
+        if let Some(made) = &self.invites.made {
+            cx.write_to_clipboard(ClipboardItem::new_string(made.url.clone()));
+        }
+    }
+
+    pub fn revoke_invite(&mut self, invite: v3::InviteId, cx: &mut Context<Self>) {
+        self.after_invite_write(self.client.revoke_invite(invite), cx);
+    }
+
+    pub fn remove_guest(&mut self, agent: v3::AgentId, cx: &mut Context<Self>) {
+        let Some(channel) = self.invites.channel else {
+            return;
+        };
+        let request = self.client.remove_guest(link::surface_id(channel), agent);
+        self.after_invite_write(request, cx);
+    }
+
+    fn after_invite_write(
+        &mut self,
+        write: impl std::future::Future<Output = Result<(), v3::ApiError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.invites.error = None;
+        let channel = self.invites.channel;
+        cx.spawn(async move |this, cx| {
+            let written = write.await;
+            this.update(cx, |state, cx| {
+                if state.invites.channel != channel {
+                    return;
+                }
+                if let Err(error) = written
+                    && error != v3::ApiError::NotFound
+                {
+                    state.invites.error = Some(invite_message(&error));
+                }
+                state.load_invites(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4568,6 +4728,22 @@ fn split_emoji(line: &str) -> (Option<String>, String) {
     (Some(first.to_string()), rest.trim().to_string())
 }
 
+fn invite_message(error: &v3::ApiError) -> String {
+    match error {
+        v3::ApiError::NotFound => "this daemon does not take guests".into(),
+        v3::ApiError::Unavailable => "the daemon is unavailable".into(),
+        v3::ApiError::Transport(_) => "the daemon did not answer".into(),
+        v3::ApiError::Invalid(_)
+        | v3::ApiError::Refused {
+            code: _,
+            message: _,
+        }
+        | v3::ApiError::Unauthorized
+        | v3::ApiError::Conflict(_)
+        | v3::ApiError::Decode(_) => field_message(error),
+    }
+}
+
 fn field_message(error: &v3::ApiError) -> String {
     match error {
         v3::ApiError::Invalid(message) => message.clone(),
@@ -5542,6 +5718,7 @@ mod tests {
             Scenario {
                 gap_once: true,
                 unavailable_once: false,
+                no_public_address: false,
             },
         );
         mock.disconnect_all();
