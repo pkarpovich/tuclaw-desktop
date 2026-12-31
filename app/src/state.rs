@@ -218,6 +218,7 @@ pub struct AppState {
     groups: Vec<v3::Group>,
     channels_error: Option<String>,
     invites: Invites,
+    invite_loads: u64,
     directory: Vec<v3::Agent>,
     agents: Vec<Agent>,
     channels: Vec<Channel>,
@@ -298,6 +299,7 @@ impl AppState {
             groups: Vec::new(),
             channels_error: None,
             invites: Invites::default(),
+            invite_loads: 0,
             directory: Vec::new(),
             agents: Vec::new(),
             channels: Vec::new(),
@@ -852,6 +854,19 @@ impl AppState {
         false
     }
 
+    fn misses_a_guest(&self) -> bool {
+        for guest in &self.invites.open.guests {
+            let mut present = false;
+            for agent in &self.directory {
+                present |= agent.id == guest.agent_id && agent.archived_at.is_none();
+            }
+            if !present {
+                return true;
+            }
+        }
+        false
+    }
+
     fn fetch_agents(&mut self, cx: &mut Context<Self>) {
         let request = self.client.agents();
         cx.spawn(async move |this, cx| {
@@ -886,16 +901,24 @@ impl AppState {
         let Some(channel) = self.invites.channel else {
             return;
         };
+        self.invite_loads += 1;
+        let load = self.invite_loads;
         let request = self.client.invites(link::surface_id(channel));
         cx.spawn(async move |this, cx| {
             let answer = request.await;
             this.update(cx, |state, cx| {
-                if state.invites.channel != Some(channel) {
+                if state.invite_loads != load {
                     return;
                 }
                 match answer {
-                    Ok(open) => state.invites.open = open,
-                    Err(error) => state.invites.error = Some(invite_message(&error)),
+                    Ok(open) => {
+                        state.invites.open = open;
+                        state.invites.load_error = None;
+                        if state.misses_a_guest() {
+                            state.fetch_agents(cx);
+                        }
+                    }
+                    Err(error) => state.invites.load_error = Some(invite_message(&error)),
                 }
                 cx.notify();
             })
@@ -924,6 +947,12 @@ impl AppState {
                 state.invites.making = false;
                 match answer {
                     Ok(made) => {
+                        let invite = v3::Invite {
+                            id: made.id,
+                            created_at: made.created_at,
+                            expires_at: made.expires_at,
+                        };
+                        state.invites.open.invites.insert(0, invite);
                         state.invites.made = Some(made);
                         state.copy_invite(cx);
                         state.load_invites(cx);
@@ -4213,6 +4242,7 @@ impl AppState {
         self.directory = agents;
         self.refresh_agents();
         self.fill_pictures(cx);
+        self.load_invites(cx);
         let selected = match self.selected {
             Some(selected) => Some(selected),
             None => self.channels.first().map(|channel| channel.id),

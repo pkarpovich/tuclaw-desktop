@@ -20,6 +20,7 @@ pub struct Invites {
     pub made: Option<v3::NewInvite>,
     pub open: v3::Invites,
     pub error: Option<String>,
+    pub load_error: Option<String>,
 }
 
 impl Invites {
@@ -99,7 +100,8 @@ pub fn opener(
     let name = name.to_string();
     let content = entity.clone();
     let opening = entity.clone();
-    Popover::new("bar-invite")
+    let ChannelId(raw) = channel;
+    Popover::new(SharedString::from(format!("bar-invite-{raw}")))
         .anchor(Anchor::TopLeft)
         .offset(px(6.))
         .on_open_change(move |open, _window, cx| {
@@ -151,7 +153,7 @@ fn panel(
     if let Some(link) = invites.link() {
         head = head.child(copied(link, entity));
     }
-    if let Some(error) = &invites.error {
+    if let Some(error) = invites.error.as_ref().or(invites.load_error.as_ref()) {
         head = head.child(
             div()
                 .debug_selector(|| "bar-invite-error".to_string())
@@ -457,6 +459,45 @@ mod tests {
                     .error
                     .as_deref()
                     .is_some_and(|error| error.contains("no public address"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_agent_list_is_read_again_for_a_present_guest(cx: &mut TestAppContext) {
+        let (mock, _state, cx) = opened(cx, Scenario::default());
+        let AgentId(guest) = mock.guest_joins(SurfaceId(1), "hub");
+        mock.fail_next_call();
+        play(&mock, cx);
+        let selector = format!("bar-guest-{guest}-remove").leak();
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+
+    #[gpui::test]
+    fn a_failed_load_is_forgotten_after_a_good_one(cx: &mut TestAppContext) {
+        let (mock, state, cx) = opened(cx, Scenario::default());
+        click(cx, "bar-invite-trigger");
+        mock.fail_next_call();
+        click(cx, "bar-invite-trigger");
+        assert!(cx.debug_bounds("bar-invite-error").is_some());
+        mock.guest_joins(SurfaceId(1), "hub");
+        play(&mock, cx);
+        assert!(cx.debug_bounds("bar-invite-error").is_none());
+        state.read_with(cx, |state, _cx| {
+            assert_eq!(state.invites().open.guests.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_guest_is_offered_no_other_channel(cx: &mut TestAppContext) {
+        let (mock, state, cx) = opened(cx, Scenario::default());
+        let guest = mock.guest_joins(SurfaceId(1), "hub");
+        play(&mock, cx);
+        state.read_with(cx, |state, _cx| {
+            assert!(
+                state
+                    .joinable_topics(crate::link::agent_id(guest))
+                    .is_empty()
             );
         });
     }

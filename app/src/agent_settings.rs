@@ -169,6 +169,11 @@ pub fn joinable(
 ) -> Vec<Joinable> {
     let wanted = link::v3_agent_id(agent);
     let mut options = Vec::new();
+    for known in directory {
+        if known.id == wanted && known.guest {
+            return options;
+        }
+    }
     for surface in surfaces {
         let mut wired = false;
         for wiring in &surface.agents {
