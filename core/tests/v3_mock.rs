@@ -462,6 +462,7 @@ fn a_gap_refetches_and_continues_from_the_head() {
         Scenario {
             gap_once: true,
             unavailable_once: false,
+            no_public_address: false,
         },
         Pace::Stepped,
     );

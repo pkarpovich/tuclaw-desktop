@@ -687,7 +687,23 @@ fn search() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("search-results", results), ("search-opened", opened)])
 }
 
-const SCENES: [(&str, Scene); 17] = [
+fn inviting_an_agent() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("General");
+    let general = stage.channel("General");
+    let window = stage.open();
+    stage.update(|state, cx| state.open_invites(general, cx));
+    stage.update(|state, cx| state.create_invite(cx));
+    stage.update(|state, cx| state.create_invite(cx));
+    stage.mock.guest_joins(SurfaceId(1), "hub");
+    stage.deliver();
+    stage.click(window, 460., 24.)?;
+    stage.update(|state, cx| state.create_invite(cx));
+    Ok(vec![("general-inviting", stage.shot(window))])
+}
+
+const SCENES: [(&str, Scene); 18] = [
+    ("inviting an agent", inviting_an_agent),
     ("search", search),
     ("away from General", away_from_general),
     ("scrolled up", scrolled_up),

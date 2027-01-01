@@ -207,6 +207,7 @@ pub fn agent(agent: &v3::Agent, busy_on: Option<&str>) -> Agent {
         home_surface_id: _,
         avatar_url,
         archived_at,
+        guest: _,
     } = agent;
     let status = match (archived_at, busy_on) {
         (Some(_), _) => AgentStatus::Archived,

@@ -17,6 +17,7 @@ pub mod files;
 pub mod form;
 pub mod icon;
 pub mod inspector;
+pub mod invite;
 pub mod link;
 pub mod live;
 pub mod local;

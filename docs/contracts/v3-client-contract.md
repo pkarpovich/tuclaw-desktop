@@ -748,3 +748,32 @@ Agreed 2026-12-31 with the desktop and the iPhone app.
 - A client that shows a window with `has_newer` does not add live messages to it. It adds them once `after` has reached the newest message.
 
 Fixture: `search.json`.
+
+## v3.30 additions: guest agents
+
+Agreed 2026-12-31 with the desktop.
+
+A guest is an agent whose turns a remote session makes: the user gives the session a one-time link into one channel, and the session joins as an agent of that channel. Its messages, runs, mentions and avatar are those of any other agent.
+
+**Reading.** Every agent in `GET /agents` gains `guest`. A guest has no `model`. A guest that left is archived (v3.21), and its messages keep their author. Joining, leaving and removal post a notice into the channel and send `surface.updated`. A client that finds an unknown agent in `surfaces[].agents[]` fetches `GET /agents` again.
+
+**`POST /surfaces/{id}/invites`** makes a link. No body. It answers `201` with `id`, `url`, `created_at` and `expires_at`. The daemon does not store the link, so `url` is in this answer only. A link works once and expires after 48 hours. `404` for an unknown channel. `409 conflict` when the channel is archived or the daemon has no public address; the client shows `message`.
+
+**`GET /surfaces/{id}/invites`** answers the links that still work and the guests that are in the channel:
+
+```json
+{"invites": [{"id": 12, "created_at": "2026-12-31T20:00:00Z", "expires_at": "2027-01-02T20:00:00Z"}],
+ "guests": [{"agent_id": 7, "joined_at": "2026-12-31T19:10:00Z", "last_seen_at": "2026-12-31T20:01:30Z", "connected": true}]}
+```
+
+`connected` means that the session waits for messages now or called in the last 5 minutes. There is no event for links and for `connected`: a client fetches the list when it shows it.
+
+**`DELETE /invites/{id}`** revokes a link: `204`, also for a used or a revoked one. `404` for an unknown one.
+
+**`DELETE /surfaces/{id}/guests/{agent_id}`** ends a visit: `204`. Whoever waits for the guest's answer gets the usual failure. `404` when the agent is not a guest in this channel now.
+
+**Refusals.** A guest comes back only by a new link, and it stays a `mention` agent of its one channel. `PATCH /agents/{id}` with `archived`, `model` or `warm`, `PUT /surfaces/{id}/agents/{agent_id}` as a lead or on another channel, and `DELETE /surfaces/{id}/agents/{agent_id}` answer `409 conflict` for it. The wiring goes away by itself when the visit ends. `description` and `listens` can change.
+
+A question to a guest fails after 2 hours without an answer. A guest without a call for 48 hours is removed.
+
+Fixtures: `invites.json`, `invite_created.json`, `agents.json`.

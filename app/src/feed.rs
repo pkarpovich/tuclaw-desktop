@@ -24,6 +24,8 @@ use crate::composer::Composer;
 use crate::control::{AvatarSize, Face, avatar, button, row_button};
 use crate::files::{self, OnOpen};
 use crate::icon::{Glyph, icon};
+use crate::invite;
+use crate::link;
 use crate::live::{LiveLook, OnStop, RunView, owner, run_card, run_view};
 use crate::local;
 use crate::message::{
@@ -1860,6 +1862,7 @@ pub fn bar_lead(entity: &Entity<AppState>, cx: &gpui::App) -> AnyElement {
                     ),
             )
             .child(face_stack(faces, &state.people(), &card::actions(entity)))
+            .children(invite_opener(entity, cx))
             .into_any_element()
         }
         Header::Direct { face, name, role } => div()
@@ -1882,6 +1885,17 @@ pub fn bar_lead(entity: &Entity<AppState>, cx: &gpui::App) -> AnyElement {
             )
             .into_any_element(),
     }
+}
+
+fn invite_opener(entity: &Entity<AppState>, cx: &gpui::App) -> Option<AnyElement> {
+    let state = entity.read(cx);
+    let selected = state.selected()?;
+    for surface in state.surfaces() {
+        if link::channel_id(surface.id) == selected && surface.archived_at.is_none() {
+            return Some(invite::opener(entity, selected, &surface.name, cx));
+        }
+    }
+    None
 }
 
 fn crumb(selector: &'static str) -> gpui_kit::base::Button {
@@ -3917,6 +3931,7 @@ mod tests {
             tuclaw_core::v3::Scenario {
                 gap_once: true,
                 unavailable_once: false,
+                no_public_address: false,
             },
         );
         mock.disconnect_all();

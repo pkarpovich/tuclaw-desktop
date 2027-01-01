@@ -1,0 +1,6 @@
+{
+  "invites": [{"id": 12, "created_at": "2026-12-31T20:00:00Z", "expires_at": "2027-01-02T20:00:00Z"}],
+  "guests": [
+    {"agent_id": 7, "joined_at": "2026-12-31T19:10:00Z", "last_seen_at": "2026-12-31T20:01:30Z", "connected": true}
+  ]
+}
