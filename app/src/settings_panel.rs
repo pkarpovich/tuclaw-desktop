@@ -45,13 +45,13 @@ impl SettingsPanel {
             None => (String::new(), String::new()),
         };
         let description = cx.new(|cx| {
-            control::field(TextareaState::new(window, cx))
+            control::field(TextareaState::new(window, cx), cx)
                 .auto_grow(2, 6)
                 .default_value(description)
                 .placeholder("What this agent does")
         });
         let model = cx.new(|cx| {
-            control::field(InputState::new(window, cx))
+            control::field(InputState::new(window, cx), cx)
                 .default_value(model)
                 .placeholder("default")
         });
@@ -568,7 +568,7 @@ impl SettingsPanel {
                                     .px(px(10.))
                                     .py(px(6.))
                                     .rounded(px(6.))
-                                    .bg(theme::accent())
+                                    .bg(theme::accent_fill())
                                     .text_color(theme::chip_text())
                                     .on_click(move |_event, window, cx| {
                                         leader.update(cx, |state, cx| {
@@ -1052,7 +1052,7 @@ pub fn toast_bar(toast: &Toast, state: Entity<AppState>) -> Div {
             button("settings-undo")
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::status_busy())
+                .text_color(theme::undo())
                 .on_click(move |_event, _window, cx| {
                     state.update(cx, |state, cx| state.undo(cx));
                 })

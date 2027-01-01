@@ -16,6 +16,7 @@ use tuclaw_desktop::local;
 use tuclaw_desktop::runlog::Disclosure;
 use tuclaw_desktop::shell::Shell;
 use tuclaw_desktop::state::{AppState, Draft};
+use tuclaw_desktop::theme;
 
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 820.;
@@ -37,6 +38,7 @@ impl Stage {
             gpui_platform::current_headless_renderer,
         );
         cx.update(gpui_kit::init);
+        cx.update(|cx| theme::set(theme::Mode::Light, cx));
         let mock = MockTransport::new(Scenario::default(), Pace::Stepped);
         let client = Client::mock(&mock);
         let state = cx.update(|cx| {
@@ -702,7 +704,64 @@ fn inviting_an_agent() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("general-inviting", stage.shot(window))])
 }
 
-const SCENES: [(&str, Scene); 18] = [
+fn turning_dark() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.select("Magnet Feed");
+    let window = stage.open();
+    stage.type_text(window, "hello there")?;
+    stage
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.dispatch_keystroke(
+                gpui::Keystroke::parse("cmd-a").expect("the keystroke parses"),
+                cx,
+            );
+        })
+        .map_err(|error| error.to_string())?;
+    stage.settle();
+    let light = stage.shot(window);
+    stage.cx.update(|cx| theme::set(theme::Mode::Dark, cx));
+    stage.settle();
+    let dark = stage.shot(window);
+    let mut bright = 0usize;
+    for pixel in dark.pixels() {
+        let Rgba([r, g, b, _]) = *pixel;
+        if r > 200 && g > 200 && b > 200 {
+            bright += 1;
+        }
+    }
+    let share = bright as f64 / f64::from(dark.width() * dark.height());
+    if share > 0.05 {
+        return Err(format!("{share:.3} of the dark window is still bright"));
+    }
+    stage.cx.update(|cx| theme::set(theme::Mode::Light, cx));
+    stage.settle();
+    if stage.shot(window) != light {
+        return Err("the window does not come back to its light colours".to_string());
+    }
+    stage.cx.update(|cx| theme::set(theme::Mode::Dark, cx));
+    stage.update(|state, cx| state.open_automations(cx));
+    let automations = stage.shot(window);
+    Ok(vec![
+        ("dark-magnet", dark),
+        ("dark-magnet-automations", automations),
+    ])
+}
+
+fn dark_settings() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.cx.update(|cx| theme::set(theme::Mode::Dark, cx));
+    stage.select("General");
+    let window = stage.open();
+    let general = stage.channel("General");
+    stage.update(|state, cx| state.open_channel_settings(general, cx));
+    Ok(vec![("dark-channel-settings", stage.shot(window))])
+}
+
+const SCENES: [(&str, Scene); 20] = [
+    ("turning dark", turning_dark),
+    ("dark settings", dark_settings),
     ("inviting an agent", inviting_an_agent),
     ("search", search),
     ("away from General", away_from_general),

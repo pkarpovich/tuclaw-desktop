@@ -95,7 +95,7 @@ impl ChannelsView {
         cx: &mut Context<Self>,
     ) -> ChannelsView {
         let new_group = cx.new(|cx| {
-            control::field(InputState::new(window, cx))
+            control::field(InputState::new(window, cx), cx)
                 .placeholder("New group, e.g. 🎬 Movie nights")
         });
         let subscriptions = vec![
@@ -156,7 +156,8 @@ impl ChannelsView {
     }
 
     fn edit(&mut self, group: GroupId, value: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| control::field(InputState::new(window, cx)).default_value(value));
+        let input =
+            cx.new(|cx| control::field(InputState::new(window, cx), cx).default_value(value));
         let subscription = cx.subscribe_in(&input, window, Self::on_edit);
         input.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
         self.editing = Some(Editing {

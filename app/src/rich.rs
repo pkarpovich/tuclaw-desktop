@@ -174,6 +174,7 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, ink: In
     let style = TextViewStyle::default()
         .with_foreground(foreground)
         .with_muted_foreground(theme::text_muted())
+        .with_dark(theme::mode() == theme::Mode::Dark)
         .with_link(theme::accent())
         .with_code_background(theme::sunken())
         .with_border(theme::border());

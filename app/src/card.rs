@@ -254,7 +254,7 @@ fn action(
 ) -> gpui_kit::base::Button {
     let (background, ink): (Hsla, Hsla) = match tone {
         Tone::Plain => (theme::sunken(), theme::text_primary()),
-        Tone::Primary => (theme::accent(), theme::chip_text()),
+        Tone::Primary => (theme::accent_fill(), theme::chip_text()),
         Tone::Off => (theme::sunken(), theme::text_muted()),
     };
     button(selector)
