@@ -759,8 +759,23 @@ fn dark_settings() -> Result<Vec<(&'static str, RgbaImage)>, String> {
     Ok(vec![("dark-channel-settings", stage.shot(window))])
 }
 
-const SCENES: [(&str, Scene); 20] = [
+fn dark_table() -> Result<Vec<(&'static str, RgbaImage)>, String> {
+    let mut stage = Stage::new();
+    stage.cx.update(|cx| theme::set(theme::Mode::Dark, cx));
+    stage.select("General");
+    let window = stage.open();
+    stage.mock.agent_posts(
+        SurfaceId(1),
+        AgentId(1),
+        "Run `mise run preview` on the Mac.\n\n| Service | State |\n|---|---|\n| Plex | running |\n| Backup | done |\n\n```sh\ndocker compose up -d\n```",
+    );
+    stage.deliver();
+    Ok(vec![("dark-table", stage.shot(window))])
+}
+
+const SCENES: [(&str, Scene); 21] = [
     ("turning dark", turning_dark),
+    ("dark table", dark_table),
     ("dark settings", dark_settings),
     ("inviting an agent", inviting_an_agent),
     ("search", search),

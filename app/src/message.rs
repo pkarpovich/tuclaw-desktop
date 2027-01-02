@@ -908,7 +908,7 @@ pub fn face(writer: &Writer) -> Face {
     let color = match writer.tone {
         Tone::User => theme::accent_fill(),
         Tone::Agent(index) => theme::agent_chip(index),
-        Tone::System => theme::status_idle(),
+        Tone::System => theme::system_chip(),
     };
     Face {
         initials: writer.initials.clone(),

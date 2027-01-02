@@ -33,6 +33,7 @@ pub fn set(mode: Mode, cx: &mut App) {
         Mode::Dark => ThemeMode::Dark,
     };
     Theme::change(kit, None, cx);
+    Theme::update(cx, |kit| kit.popover = raised());
 }
 
 pub fn follow_system(window: &mut Window, cx: &mut App) {
@@ -67,6 +68,10 @@ pub fn pressed() -> Hsla {
 
 pub fn sunken() -> Hsla {
     tone(rgba(0x0000000d), rgba(0xffffff0f))
+}
+
+pub fn inline_code() -> Hsla {
+    tone(rgb(0xf5f5f5), rgba(0xffffff17))
 }
 
 pub fn border() -> Hsla {
@@ -167,6 +172,10 @@ pub fn activity() -> Hsla {
 
 pub fn status_idle() -> Hsla {
     tone(rgb(0x4ba36a), rgb(0x5cb87c))
+}
+
+pub fn system_chip() -> Hsla {
+    tone(rgb(0x4ba36a), rgb(0x3d7f54))
 }
 
 pub fn status_busy() -> Hsla {
@@ -309,6 +318,7 @@ mod tests {
         for (name, ink, fill) in [
             ("a count", chip_text(), accent_fill()),
             ("an activity count", chip_text(), activity()),
+            ("the system avatar", chip_text(), system_chip()),
             ("a dark button", card(), text_primary()),
             ("Undo", undo(), text_primary()),
         ] {

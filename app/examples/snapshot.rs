@@ -272,6 +272,7 @@ fn main() {
     } else {
         channel.replace(' ', "-")
     };
+    let name = if dark { format!("{name}-dark") } else { name };
     let path = directory.join(format!("{name}.png"));
     image.save(&path).expect("the png is written");
     println!("{}", path.display());

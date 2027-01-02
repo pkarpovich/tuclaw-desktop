@@ -1,4 +1,4 @@
-use gpui::{ElementId, SharedString};
+use gpui::{ElementId, HighlightStyle, SharedString};
 use gpui_kit::base::text::{TextView, TextViewStyle};
 
 use crate::theme;
@@ -177,6 +177,10 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, ink: In
         .with_dark(theme::mode() == theme::Mode::Dark)
         .with_link(theme::accent())
         .with_code_background(theme::sunken())
+        .with_inline_code(HighlightStyle {
+            background_color: Some(theme::inline_code()),
+            ..HighlightStyle::default()
+        })
         .with_border(theme::border());
     TextView::markdown(id, text)
         .style(style)

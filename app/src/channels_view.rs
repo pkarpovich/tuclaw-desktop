@@ -58,6 +58,7 @@ impl Render for Dragged {
             .py(px(7.))
             .rounded(px(10.))
             .bg(theme::raised())
+            .text_color(theme::text_primary())
             .border_1()
             .border_color(theme::accent())
             .shadow(vec![BoxShadow {
