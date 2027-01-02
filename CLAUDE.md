@@ -161,8 +161,8 @@ renders of it. **Open the relevant screenshot before touching a view.**
 
 The full list of non-goals lives in `docs/plans/completed/20260826-tuclaw-desktop-v1.md`, the plan
 this repository was built from. The short version (networking, the voice player and images and files have since landed): no
-pickers, no structured message cards, no message editing or reactions, no dark
-mode, and no local time — grouping and the
+pickers, no structured message cards, no message editing or reactions,
+and no local time — grouping and the
 clock both run at UTC, because `time`'s `now_local` needs `local-offset` and is unsound in a threaded
 process. Several controls are drawn and inert on purpose — the sidebar toggle, the back/forward
 arrows, the composer's emoji and format icons. Their
@@ -172,6 +172,8 @@ inertness is a decision, not a bug; do not wire them up without being asked.
 tone at a time as views need them, because an unused `pub` colour is dead code under the
 `-D warnings` gate. Tones are `pub fn name() -> Hsla`, not consts — `rgb`/`rgba` are not `const fn`
 at the pinned revision.
+
+**The app is light or dark with macOS, and has no setting of its own** (variant A of the `Dark theme in tuclaw desktop` canvas). `theme::tone(light, dark)` picks by a thread-local `Mode`, so a colour still takes no `cx`; a tone with one value (`accent_fill`, `chip_text`, the `viewer_*` ones) is the same in both. `theme::follow_system`, called first in every `open_window` closure of `run()`, takes the window's appearance and observes its changes; `theme::set` also switches the Kit's own theme, which repaints every window, and gives it `raised` as the surface of a Markdown table. `TextViewStyle::default()` in `rich::markdown` is the Kit's light palette, so every colour it holds is set there, inline code included. Read tones in `render` and never keep one in a field: a kept colour stays in the old mode. The input selection is the one the Kit keeps, so `control::field` sets it again when the Kit theme changes. A fill under white text is `accent_fill`, never `accent`, which is light in the dark mode; a dark button is `text_primary` under `card`, which turns over by itself. `mise run snapshot <channel> --dark` renders any screen, and the visual scenes `turning dark`, `dark table` and `dark settings` cover it.
 
 ## Code style
 

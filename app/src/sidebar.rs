@@ -175,9 +175,9 @@ impl Sidebar {
             element.child(working_dot(&selector_name))
         };
         let element = if replies > 0 {
-            element.child(count_badge(replies, theme::accent()))
+            element.child(count_badge(replies, theme::accent_fill()))
         } else if marked && unread > 0 {
-            element.child(count_badge(unread, theme::accent()))
+            element.child(count_badge(unread, theme::accent_fill()))
         } else if marked {
             element.child(marked_dot(&selector_name))
         } else if unread > 0 {
@@ -509,7 +509,7 @@ fn footer(people: &People, state: Entity<AppState>) -> Div {
     };
     let face = Face {
         initials: SharedString::from(link::initials(name)),
-        color: theme::accent(),
+        color: theme::accent_fill(),
         picture: people.picture(picture.as_ref()),
     };
     div()

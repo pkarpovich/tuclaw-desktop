@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use gpui::{
-    FontWeight, Hsla, Image, InteractiveElement, ParentElement, SharedString, Styled, phi, px,
+    Context, FontWeight, Hsla, Image, InteractiveElement, ParentElement, SharedString, Styled, phi,
+    px,
 };
 use gpui_kit::base::input::{InputBaseState, InputEditorStyle, InputModeKind};
 use gpui_kit::base::{
     Avatar, AvatarFallback, AvatarImage, Button, Switch, SwitchThumb, Toggle, ToggleGroup,
 };
+use gpui_kit::component::Theme;
 
 use crate::theme;
 
@@ -48,7 +50,7 @@ pub fn action(selector: impl Into<SharedString>, tone: Tone, size: Size) -> Butt
         .text_size(px(text));
     match tone {
         Tone::Primary => action
-            .bg(theme::accent())
+            .bg(theme::accent_fill())
             .text_color(theme::chip_text())
             .font_weight(FontWeight::SEMIBOLD),
         Tone::Solid => action
@@ -81,7 +83,7 @@ pub fn segment(selector: &'static str, pressed: bool) -> Toggle {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_secondary())
         .styles(|styles| {
-            styles.pressed(|style| style.bg(theme::raised()).text_color(theme::text_primary()))
+            styles.pressed(|style| style.bg(theme::pressed()).text_color(theme::text_primary()))
         })
 }
 
@@ -158,15 +160,24 @@ pub fn switch(selector: impl Into<SharedString>, checked: bool) -> Switch {
             SwitchThumb::new(checked)
                 .size(px(12.))
                 .rounded_full()
-                .bg(theme::raised())
+                .bg(theme::thumb())
                 .styles(|styles| styles.checked(|style| style.ml(px(12.)))),
         )
 }
 
-pub fn field<M: InputModeKind>(mut state: InputBaseState<M>) -> InputBaseState<M> {
-    state.set_editor_style(InputEditorStyle {
+pub fn field<M: InputModeKind>(
+    mut state: InputBaseState<M>,
+    cx: &mut Context<InputBaseState<M>>,
+) -> InputBaseState<M> {
+    state.set_editor_style(editor_style());
+    cx.observe_global::<Theme>(|state, _cx| state.set_editor_style(editor_style()))
+        .detach();
+    state
+}
+
+fn editor_style() -> InputEditorStyle {
+    InputEditorStyle {
         selection: theme::text_selection(),
         ..InputEditorStyle::default()
-    });
-    state
+    }
 }

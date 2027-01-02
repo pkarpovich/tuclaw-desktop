@@ -82,6 +82,7 @@ pub fn run() {
                     state.update(cx, |state, cx| state.start(cx));
                     notify::attach(&state, notify::system(), cx);
                     let opening = cx.open_window(options, |window, cx| {
+                        theme::follow_system(window, cx);
                         let shell = cx.new(|cx| {
                             Shell::new(state, window, cx).with_stamp(Stamp::of_preview())
                         });
@@ -90,7 +91,10 @@ pub fn run() {
                     show(opening, cx);
                 }
                 Startup::Failed(view) => {
-                    let opening = cx.open_window(options, |_, cx| cx.new(|_| view));
+                    let opening = cx.open_window(options, |window, cx| {
+                        theme::follow_system(window, cx);
+                        cx.new(|_| view)
+                    });
                     show(opening, cx);
                 }
             }

@@ -10,12 +10,14 @@ use tuclaw_desktop::recorder::{Recorder, Take};
 use tuclaw_desktop::runlog::Disclosure;
 use tuclaw_desktop::shell::Shell;
 use tuclaw_desktop::state::AppState;
+use tuclaw_desktop::theme;
 
 fn main() {
     let channel = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "Magnet Feed".to_string());
     let open_logs = std::env::args().any(|arg| arg == "--open-logs");
+    let dark = std::env::args().any(|arg| arg == "--dark");
     let inspect = std::env::args().any(|arg| arg == "--inspect");
     let profile = std::env::args().any(|arg| arg == "--profile");
     let channel_settings = std::env::args().any(|arg| arg == "--channel-settings");
@@ -46,6 +48,9 @@ fn main() {
         gpui_platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);
+    if dark {
+        cx.update(|cx| theme::set(theme::Mode::Dark, cx));
+    }
     let mock = match std::env::var("TUCLAW_MOCK_WORLD") {
         Ok(path) => {
             let seed = tuclaw_desktop::link::load_seed(std::path::Path::new(&path))
@@ -267,6 +272,7 @@ fn main() {
     } else {
         channel.replace(' ', "-")
     };
+    let name = if dark { format!("{name}-dark") } else { name };
     let path = directory.join(format!("{name}.png"));
     image.save(&path).expect("the png is written");
     println!("{}", path.display());

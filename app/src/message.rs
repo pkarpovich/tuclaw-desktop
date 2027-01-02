@@ -584,7 +584,7 @@ fn voice_card(id: MessageId, voice: &Voice, transcript: String, controls: Contro
         .w(px(30.))
         .h(px(30.))
         .rounded_full()
-        .bg(theme::accent())
+        .bg(theme::accent_fill())
         .shadow(vec![BoxShadow {
             color: theme::shadow(),
             offset: point(px(0.), px(2.)),
@@ -906,9 +906,9 @@ pub fn avatar(writer: &Writer) -> Avatar {
 
 pub fn face(writer: &Writer) -> Face {
     let color = match writer.tone {
-        Tone::User => theme::accent(),
+        Tone::User => theme::accent_fill(),
         Tone::Agent(index) => theme::agent_chip(index),
-        Tone::System => theme::status_idle(),
+        Tone::System => theme::system_chip(),
     };
     Face {
         initials: writer.initials.clone(),

@@ -153,8 +153,9 @@ pub struct SearchView {
 
 impl SearchView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> SearchView {
-        let input =
-            cx.new(|cx| control::field(InputState::new(window, cx)).placeholder("Search messages"));
+        let input = cx.new(|cx| {
+            control::field(InputState::new(window, cx), cx).placeholder("Search messages")
+        });
         let observation = cx.observe(&state, |_view, _state, cx| cx.notify());
         let typing = cx.subscribe_in(&input, window, Self::typed);
         SearchView {

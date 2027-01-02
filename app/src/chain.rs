@@ -265,7 +265,7 @@ fn step_row(chain: &Chain, step: &Step, people: &People, now: OffsetDateTime) ->
         },
         None => Face {
             initials: SharedString::new_static("?"),
-            color: theme::status_idle(),
+            color: theme::system_chip(),
             picture: None,
         },
     };

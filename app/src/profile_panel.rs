@@ -29,12 +29,12 @@ impl ProfilePanel {
     ) -> ProfilePanel {
         let me = state.read(cx).people().me.clone();
         let name = cx.new(|cx| {
-            control::field(InputState::new(window, cx))
+            control::field(InputState::new(window, cx), cx)
                 .default_value(me.name.clone())
                 .placeholder("Your name")
         });
         let description = cx.new(|cx| {
-            control::field(TextareaState::new(window, cx))
+            control::field(TextareaState::new(window, cx), cx)
                 .auto_grow(3, 8)
                 .default_value(me.description.clone())
                 .placeholder("A few words about you")
@@ -144,7 +144,7 @@ impl Render for ProfilePanel {
         };
         let face = Face {
             initials: SharedString::from(link::initials(&me.name)),
-            color: theme::accent(),
+            color: theme::accent_fill(),
             picture,
         };
         let length = self.description.read(cx).value().chars().count();

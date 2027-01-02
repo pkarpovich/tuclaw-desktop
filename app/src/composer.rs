@@ -74,7 +74,7 @@ impl Composer {
     ) -> Composer {
         let placeholder = placeholder.into();
         let input = cx.new(|cx| {
-            control::field(TextareaState::new(window, cx))
+            control::field(TextareaState::new(window, cx), cx)
                 .auto_grow(1, MAX_ROWS)
                 .submit_on_enter(true)
                 .placeholder(placeholder)
@@ -326,8 +326,8 @@ impl Composer {
                 .child("Talk"),
             Talk::Send => chip
                 .accessibility_label("Send the voice message")
-                .border_color(theme::accent())
-                .bg(theme::accent())
+                .border_color(theme::accent_fill())
+                .bg(theme::accent_fill())
                 .text_color(theme::chip_text())
                 .child(icon(Glyph::Send, px(13.), theme::chip_text()))
                 .child("Send voice"),
@@ -846,7 +846,7 @@ impl Composer {
                 .bg(theme::sunken())
                 .child(icon(Glyph::Send, px(16.), theme::text_muted())),
             Sendable::Ready => send
-                .bg(theme::accent())
+                .bg(theme::accent_fill())
                 .shadow(vec![
                     BoxShadow::new(px(0.), px(3.), theme::shadow())
                         .blur_radius(px(8.))
