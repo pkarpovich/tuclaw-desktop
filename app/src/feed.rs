@@ -3969,9 +3969,9 @@ mod tests {
     #[gpui::test]
     fn the_day_index_stays_open_while_the_pointer_crosses_to_the_day_card(cx: &mut TestAppContext) {
         let mut seed = crate::testing::long_world(0);
-        let now = crate::local::now();
+        let midnight = crate::local::local(crate::local::now()).replace_time(time::Time::MIDNIGHT);
         for id in 1..=12 {
-            let created = (now - time::Duration::minutes(id * 5))
+            let created = (midnight + time::Duration::minutes(60 - id * 5))
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("formats");
             let message = serde_json::json!({
